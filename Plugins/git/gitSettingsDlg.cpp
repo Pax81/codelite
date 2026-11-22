@@ -48,6 +48,7 @@ GitSettingsDlg::GitSettingsDlg(wxWindow* parent,
     m_checkBoxLog->SetValue(data.GetFlags() & GitEntry::VerboseLog);
     m_checkBoxTerminal->SetValue(data.GetFlags() & GitEntry::ShowTerminal);
     m_checkBoxShowBlameInStatusBar->SetValue(data.IsShowBlameInfoInStatusBar());
+    m_checkBoxChangeMarkers->SetValue(data.IsShowChangeMarkers());
     GitEntry::GitProperties props = GitEntry::ReadGitProperties(localRepoPath);
 
     m_textCtrlGlobalEmail->ChangeValue(props.global_email);
@@ -78,6 +79,10 @@ void GitSettingsDlg::OnOK(wxCommandEvent& event)
     if (!m_projectNameHash.empty() && (repopath != m_userEnteredRepoPath)) {
         m_userEnteredRepoPath = repopath;
         data.SetProjectUserEnteredRepoPath(repopath, m_projectNameHash);
+        // Save the change-markers setting here too: this early-return path does not post
+        // wxEVT_GIT_CONFIG_CHANGED, and GitPlugin::OnSettings re-reads the setting after
+        // the dialog closes (also for the wxID_REFRESH return code)
+        data.SetShowChangeMarkers(m_checkBoxChangeMarkers->IsChecked());
         data.Save();
 
         // The git repo path was changed, so we need to  flag a reload
@@ -101,6 +106,9 @@ void GitSettingsDlg::OnOK(wxCommandEvent& event)
         flags |= GitEntry::ShowCommitInfo;
 
     data.SetFlags(flags);
+    // Dedicated member, NOT a bit of the flags rebuild above (that block starts from
+    // flags = 0 and would drop everything the dialog does not show)
+    data.SetShowChangeMarkers(m_checkBoxChangeMarkers->IsChecked());
     data.Save();
 
     GitEntry::GitProperties props;

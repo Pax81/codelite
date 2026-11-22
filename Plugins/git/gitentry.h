@@ -152,6 +152,10 @@ class GitEntry : public clConfigItem
     int m_gitBlameDlgHSashPos;
     int m_gitBlameDlgVSashPos;
     wxString m_difftool;
+    // Dedicated bool (not a m_flags bit): a new flags bit would be absent in every existing
+    // git.conf and the feature would default to OFF for existing users. A missing JSON key
+    // keeps the default ON.
+    bool m_showChangeMarkers = true;
 
 public:
     enum {
@@ -252,6 +256,8 @@ public:
     JSONItem ToJSON() const override;
 
     bool IsShowBlameInfoInStatusBar() const { return m_flags & ShowCommitInfo; }
+    bool IsShowChangeMarkers() const { return m_showChangeMarkers; }
+    void SetShowChangeMarkers(bool show) { this->m_showChangeMarkers = show; }
     void SetDifftool(const wxString& difftool) { this->m_difftool = difftool; }
     const wxString& GetDifftool() const { return m_difftool; }
 };

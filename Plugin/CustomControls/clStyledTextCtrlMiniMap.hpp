@@ -13,6 +13,7 @@
 #if wxCHECK_VERSION(3, 3, 2)
 #define wxHAS_MINIMAP 1
 #include "codelite_exports.h"
+#include "git_change_marker.h"
 
 #include <wx/overlay.h>
 #include <wx/stc/stc.h>
@@ -58,6 +59,26 @@ public:
     //
     // Note that alpha components of the colours are also used here.
     void SetThumbColours(const wxColour& colNormal, const wxColour& colDragging);
+
+    // Draw the given git change markers (sorted by document line) along the right edge
+    // of the map, using the same colours as the associated editor uses for its own bars.
+    void SetChangeMarkers(const ChangeMarkers& markers,
+                          const wxColour& added,
+                          const wxColour& modified,
+                          const wxColour& deleted)
+    {
+        m_changeMarkers = markers;
+        m_changeColourAdded = added;
+        m_changeColourModified = modified;
+        m_changeColourDeleted = deleted;
+        Refresh();
+    }
+
+    void ClearChangeMarkers()
+    {
+        m_changeMarkers.clear();
+        Refresh();
+    }
 
 private:
     // Check if the cached information about visible and total number of lines
@@ -111,6 +132,9 @@ private:
     // Get the current thumb position and height.
     ThumbInfo GetThumbInfo() const;
 
+    // Draw the git change markers in the right-edge band of the map.
+    void DrawChangeMarkers(wxDC& dc);
+
     void DrawVisibleZone(wxDC& dc);
 
     // Event handlers, both for the map itself and for the associated editor.
@@ -151,6 +175,10 @@ private:
 
     // Colours used for the thumb in normal state and when dragging.
     wxColour m_thumbColNormal, m_thumbColDragging;
+
+    // Git change markers (sorted by document line) and the colours used to draw them.
+    ChangeMarkers m_changeMarkers;
+    wxColour m_changeColourAdded, m_changeColourModified, m_changeColourDeleted;
 
     // Overlay showing the visible zone indicator being dragged.
     wxOverlay m_overlay;

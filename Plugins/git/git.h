@@ -45,6 +45,7 @@
 #include "project.h" // wxStringSet_t
 
 #include <map>
+#include <memory>
 #include <optional>
 #include <queue>
 #include <set>
@@ -58,6 +59,7 @@ class wxTerminalViewCtrl;
 class clTreeCtrl;
 class clCommandProcessor;
 class GitCommitDlg;
+class GitChangesProvider;
 
 #define GIT_TAB_NAME "Git"
 
@@ -185,6 +187,10 @@ class GitPlugin : public IPlugin
     size_t m_configFlags = 0;
     wxString m_lastBlameMessage;
     bool m_isRemoteWorkspace = false;
+    // "Show change markers in editor and minimap" setting (git.conf, default: on)
+    bool m_showChangeMarkers = true;
+    // Computes the per-file git change markers (vs HEAD) and posts wxEVT_GIT_FILE_CHANGES
+    std::unique_ptr<GitChangesProvider> m_changesProvider;
     wxString m_remoteWorkspaceAccount;
     clCodeLiteRemoteProcess m_remoteProcess;
     wxString m_codeliteRemoteScriptPath;
@@ -298,6 +304,15 @@ private:
 
     // Respond to local events
     void OnGitActionDone(clSourceControlEvent& event);
+
+    // Editor events forwarded to the git-change-markers provider
+    void OnFileLoadedForMarkers(clCommandEvent& e);
+    void OnEditorModifiedForMarkers(clCommandEvent& e);
+    void OnInitDoneForMarkers(wxCommandEvent& e);
+    void OnGitConfigChanged(wxCommandEvent& e);
+    /// Applies the show-change-markers setting and clears / refreshes the overlays on an
+    /// on<->off transition. Idempotent.
+    void DoUpdateChangeMarkersSetting(bool show);
     bool HandleErrorsOnRemoteRepo(const wxString& output) const;
 
     // Remote callbacks
@@ -314,6 +329,12 @@ public:
     void WorkspaceClosed();
 
     bool IsRemoteWorkspace() const { return m_isRemoteWorkspace; }
+
+    /// The "show change markers" git setting (used by GitChangesProvider)
+    bool IsShowChangeMarkers() const { return m_showChangeMarkers; }
+
+    /// Path of the configured git executable (used by GitChangesProvider)
+    const wxString& GetGitExecutablePath() const { return m_pathGITExecutable; }
 
     /**
      * @brief create git process and return the process handle

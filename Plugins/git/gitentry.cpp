@@ -99,6 +99,7 @@ void GitEntry::FromJSON(const JSONItem& json)
     m_gitBlameDlgMainSashPos = json.namedObject("m_gitBlameDlgMainSashPos").toInt(m_gitBlameDlgMainSashPos);
     m_gitBlameDlgHSashPos = json.namedObject("m_gitBlameDlgHSashPos").toInt(m_gitBlameDlgHSashPos);
     m_gitBlameDlgVSashPos = json.namedObject("m_gitBlameDlgVSashPos").toInt(m_gitBlameDlgVSashPos);
+    m_showChangeMarkers = json.namedObject("m_showChangeMarkers").toBool(m_showChangeMarkers);
 
     wxString defaultGitShell;
     GitLocator locator;
@@ -165,6 +166,7 @@ JSONItem GitEntry::ToJSON() const
     json.addProperty("m_gitBlameDlgMainSashPos", m_gitBlameDlgMainSashPos);
     json.addProperty("m_gitBlameDlgHSashPos", m_gitBlameDlgHSashPos);
     json.addProperty("m_gitBlameDlgVSashPos", m_gitBlameDlgVSashPos);
+    json.addProperty("m_showChangeMarkers", m_showChangeMarkers);
 
     // Add the git commands array
     JSONItem arrCommands = JSONItem::createArray();

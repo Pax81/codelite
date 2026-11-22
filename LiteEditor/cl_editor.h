@@ -37,6 +37,7 @@
 #include "cl_unredo.h"
 #include "context_base.h"
 #include "database/entry.h"
+#include "git_change_marker.h"
 #include "globals.h"
 #include "lexer_configuration.h"
 #include "navigationmanager.h"
@@ -253,6 +254,31 @@ public:
     int GetEditorBitmap() const { return m_editorBitmap; }
 
     void NotifyMarkerChanged(int lineNumber = wxNOT_FOUND);
+
+    /**
+     * @brief set the git change markers (lines added/modified/deleted compared to HEAD)
+     *
+     * The markers are drawn as colored bars on the window's left edge. The colours are
+     * resolved from the current editor theme at paint time (see GetChangeMarkerColors()).
+     * @param markers must be sorted by document line (a line may appear twice: once with
+     *        Added/Modified and once with Deleted)
+     */
+    void SetGitChangeMarkers(const ChangeMarkers& markers);
+
+    /// Remove all git change markers
+    void ClearGitChangeMarkers();
+
+    /**
+     * @brief return the current git change markers plus the colours resolved from the
+     * current editor theme. Used by MainBook to seed/re-seed the editor's minimap.
+     */
+    std::pair<ChangeMarkers, ChangeMarkerColors> GetGitChangeMarkers() const;
+
+    /**
+     * @brief resolve the git change marker colours from the current editor theme
+     * (light or dark colour set, depending on the default background luminance)
+     */
+    ChangeMarkerColors GetChangeMarkerColors() const;
 
     /**
      * @brief static version
@@ -1069,6 +1095,8 @@ private:
     void OnCallTipClick(wxStyledTextEvent& event);
     void OnScnPainted(wxStyledTextEvent& event);
     void OnSciUpdateUI(wxStyledTextEvent& event);
+    void OnGitMarkersPaint(wxPaintEvent& event);
+    void DoDrawGitChangeMarkers(wxDC& dc);
     void OnContextMenu(wxContextMenuEvent& event);
     void OnKeyDown(wxKeyEvent& event);
     void OnKeyUp(wxKeyEvent& event);
@@ -1099,6 +1127,11 @@ private:
 
     wxFileName m_fileName;
     wxString m_project;
+
+    // Git change markers (lines added/modified/deleted compared to HEAD), sorted by document
+    // line. The colours are NOT stored here: they are resolved from the theme at paint time.
+    ChangeMarkers m_gitChangeMarkers;
+
     wxStopWatch m_watch;
     ContextBasePtr m_context;
     EditorDeltasHolder* m_deltas; // Holds any text position changes, in case they affect FindinFiles results

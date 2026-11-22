@@ -30,6 +30,7 @@
 #include "LSP/LSPManager.hpp"
 #include "MarkdownEditor.hpp"
 #include "WelcomePage.h"
+#include "assistant/common/json.hpp"
 #include "clEditorFromPage.hpp"
 #include "clFileSystemWatcher.h"
 #include "clIdleEventThrottler.hpp"
@@ -146,6 +147,17 @@ wxString create_platform_filepath(const wxString& fullpath)
 #endif
 }
 
+/// Locates the clEditor owning the given control, or nullptr
+clEditor* FindEditorForCtrl(const std::vector<clEditor*>& editors, wxStyledTextCtrl* ctrl)
+{
+    for (auto* editor : editors) {
+        if (editor->GetCtrl() == ctrl) {
+            return editor;
+        }
+    }
+    return nullptr;
+}
+
 int FrameTimerId = wxNewId();
 // return the wxBORDER_SIMPLE that matches the current application theme
 wxBorder get_border_simple_theme_aware_bit()
@@ -254,6 +266,7 @@ void MainBook::ConnectEvents()
     EventNotifier::Get()->Bind(wxEVT_FILE_SAVED, &MainBook::OnEditorSaved, this);
     // we handle a "load file" as if the file was saved
     EventNotifier::Get()->Bind(wxEVT_FILE_LOADED, &MainBook::OnEditorSaved, this);
+    EventNotifier::Get()->Bind(wxEVT_GIT_FILE_CHANGES, &MainBook::OnGitFileChanges, this);
     EventNotifier::Get()->Bind(wxEVT_SESSION_LOADED, &MainBook::OnSessionLoaded, this);
     Bind(wxEVT_IDLE, &MainBook::OnIdle, this);
     clFileSystemWatcher::Get().Start();
@@ -293,6 +306,7 @@ MainBook::~MainBook()
     EventNotifier::Get()->Unbind(wxEVT_EDITOR_MODIFIED, &MainBook::OnEditorModified, this);
     EventNotifier::Get()->Unbind(wxEVT_FILE_SAVED, &MainBook::OnEditorSaved, this);
     EventNotifier::Get()->Unbind(wxEVT_FILE_LOADED, &MainBook::OnEditorSaved, this);
+    EventNotifier::Get()->Unbind(wxEVT_GIT_FILE_CHANGES, &MainBook::OnGitFileChanges, this);
 
     Unbind(wxEVT_IDLE, &MainBook::OnIdle, this);
     if (m_findBar) {
@@ -1523,6 +1537,17 @@ clStyledTextCtrlMiniMap* MainBook::SelectMinimapForEditor(wxStyledTextCtrl* ctrl
 
     // If we reached here, we could not locate a mini-map for the editor, add one.
     auto minimap = CreateMinimapForEditor(ctrl);
+
+    // Seed the new minimap with the markers the editor already holds, so that switching
+    // tabs (which may delete and re-create the minimaps) keeps the decorations.
+    if (minimap) {
+        if (auto* editor = FindEditorForCtrl(GetAllEditors(), ctrl)) {
+            const auto [markers, colors] = editor->GetGitChangeMarkers();
+            if (!markers.empty()) {
+                minimap->SetChangeMarkers(markers, colors.added, colors.modified, colors.deleted);
+            }
+        }
+    }
     static size_t counter{0};
     wxString title = "Minimap_" + std::to_string(++counter);
     m_miniMapsBook->AddPage(minimap, title, false);
@@ -1897,6 +1922,23 @@ void MainBook::DoUpdateEditorsThemes()
     }
 
 #if wxHAS_MINIMAP
+    // The editor itself resolves the git change marker colours at paint time, but the
+    // minimaps store them: re-push the markers with the fresh colours.
+    for (auto* editor : editors) {
+        auto [markers, colors] = editor->GetGitChangeMarkers();
+        if (markers.empty()) {
+            continue;
+        }
+        int where = FindMiniMapIndexForEditor(editor->GetCtrl());
+        if (where == wxNOT_FOUND) {
+            continue;
+        }
+        auto* minimap = dynamic_cast<clStyledTextCtrlMiniMap*>(m_miniMapsBook->GetPage(where));
+        if (minimap) {
+            minimap->SetChangeMarkers(markers, colors.added, colors.modified, colors.deleted);
+        }
+    }
+
     for (size_t i = 0; i < m_miniMapsBook->GetPageCount(); ++i) {
         auto page = m_miniMapsBook->GetPage(i);
         clStyledTextCtrlMiniMap* mm = dynamic_cast<clStyledTextCtrlMiniMap*>(page);
@@ -2236,6 +2278,63 @@ void MainBook::OnIdle(wxIdleEvent& event)
 void MainBook::OnEditorModified(clCommandEvent& event) { event.Skip(); }
 
 void MainBook::OnEditorSaved(clCommandEvent& event) { event.Skip(); }
+
+void MainBook::OnGitFileChanges(clCommandEvent& event)
+{
+    // Payload: GetFileName() = RealPath-normalized file path, GetString() = JSON:
+    // {"added":[...], "modified":[...], "deletedAfter":[...], "empty":bool}
+    const wxString path = FileUtils::RealPath(event.GetFileName());
+
+    clEditor* editor = nullptr;
+    for (auto* e : GetAllEditors()) {
+        if (FileUtils::RealPath(e->GetFileName().GetFullPath()) == path) {
+            editor = e;
+            break;
+        }
+    }
+
+    if (editor == nullptr) {
+        // The editor was closed while the git plugin was computing the markers
+        return;
+    }
+
+    ChangeMarkers markers;
+    bool empty = true;
+    nlohmann::json json = nlohmann::json::parse(event.GetString().ToStdString(wxConvUTF8), nullptr, false);
+    if (!json.is_discarded() && !json.value("empty", false)) {
+        const std::pair<const char*, ChangeType> types[] = {
+            {"added", ChangeType::Added}, {"modified", ChangeType::Modified}, {"deletedAfter", ChangeType::Deleted}};
+        for (const auto& [key, type] : types) {
+            if (json.contains(key) && json[key].is_array()) {
+                for (const auto& line : json[key]) {
+                    if (line.is_number_integer()) {
+                        markers.push_back(ChangeMarker{line.get<int>(), type});
+                    }
+                }
+            }
+        }
+        empty = markers.empty();
+    }
+
+    if (empty) {
+        editor->ClearGitChangeMarkers();
+    } else {
+        editor->SetGitChangeMarkers(markers);
+    }
+
+#if wxHAS_MINIMAP
+    // Keep the minimap of that editor in sync (if it exists). The colours are the ones the
+    // editor resolves from its own theme.
+    int where = FindMiniMapIndexForEditor(editor->GetCtrl());
+    if (where != wxNOT_FOUND) {
+        auto* minimap = dynamic_cast<clStyledTextCtrlMiniMap*>(m_miniMapsBook->GetPage(where));
+        if (minimap) {
+            const auto [mmMarkers, colors] = editor->GetGitChangeMarkers();
+            minimap->SetChangeMarkers(mmMarkers, colors.added, colors.modified, colors.deleted);
+        }
+    }
+#endif
+}
 
 void MainBook::OnSessionLoaded(clCommandEvent& event) { event.Skip(); }
 

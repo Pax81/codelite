@@ -48,4 +48,35 @@ The following commands are supported by the git plugin (either from the toolbar 
 
 ![git console](images/git_console.png)
 
+## Change markers in the editor and minimap
+---
+
+With the git plugin installed, CodeLite shows which lines of the open files differ from the last commit (`HEAD`), in the
+style of VS Code:
+
+| Change vs `HEAD` | Editor (left edge, in front of the gutter) | Minimap (right edge) |
+|---|---|---|
+| Added line(s) | green bar, full line height | green bar |
+| Modified line(s) | blue bar, full line height | blue bar |
+| Deleted content | red marker at the boundary after the line above the deletion | red bar |
+| Untracked / new file | all lines green | all lines green |
+| File not in a git repository | nothing | nothing |
+
+The markers are updated when a file is opened, activated, saved, reloaded from disk, typed in (debounced by 500 ms) and
+after git operations (commit, checkout, refresh, ...). The diff always runs against `HEAD` (working buffer vs last
+commit), never against the index.
+
+The feature can be turned off in the git plugin settings (menu `Plugins` &#8594; `Git` &#8594; `Settings...`), via the checkbox
+"Show change markers in editor and minimap" (default: on).
+
+Known limitations (v1):
+
+- **Remote (SFTP) workspaces:** disabled.
+- **Renamed / copied files** (`R `/`C ` in `git status`) are shown as entirely added.
+- **Undo back to the saved state** (without saving) may keep stale markers until the next keystroke, save, tab switch or
+  file reload.
+- **Large files** (buffers over ~2 MB) are skipped.
+- **Binary, ignored and untracked-but-deleted files** show no markers; a file deleted from disk while still open hides
+  its markers.
+
  [1]: https://gitforwindows.org/

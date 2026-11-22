@@ -290,6 +290,7 @@ private:
     void OnPageChanging(wxBookCtrlEvent& e);
     void OnEditorModified(clCommandEvent& event);
     void OnEditorSaved(clCommandEvent& event);
+    void OnGitFileChanges(clCommandEvent& event);
     void OnProjectFileAdded(clCommandEvent& e);
     void OnProjectFileRemoved(clCommandEvent& e);
     void OnWorkspaceLoaded(clWorkspaceEvent& e);

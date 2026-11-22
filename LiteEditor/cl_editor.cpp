@@ -88,6 +88,8 @@
 #include <optional>
 #include <tuple>
 #include <wx/dataobj.h>
+#include <wx/dcbuffer.h>
+#include <wx/dcgraph.h>
 #include <wx/display.h>
 #include <wx/ffile.h>
 #include <wx/filedlg.h>
@@ -518,6 +520,7 @@ clEditor::clEditor(wxWindow* parent)
     Bind(wxEVT_STC_SAVEPOINTREACHED, &clEditor::OnSavePoint, this);
     Bind(wxEVT_STC_SAVEPOINTLEFT, &clEditor::OnSavePoint, this);
     Bind(wxEVT_STC_MODIFIED, &clEditor::OnChange, this);
+    Bind(wxEVT_PAINT, &clEditor::OnGitMarkersPaint, this);
     Bind(wxEVT_CONTEXT_MENU, &clEditor::OnContextMenu, this);
     Bind(wxEVT_KEY_DOWN, &clEditor::OnKeyDown, this);
     Bind(wxEVT_KEY_UP, &clEditor::OnKeyUp, this);
@@ -1454,6 +1457,130 @@ void clEditor::SetEnsureCaretIsVisible(int pos, bool preserveSelection /*=true*/
 }
 
 void clEditor::OnScnPainted(wxStyledTextEvent& event) { event.Skip(); }
+
+void clEditor::SetGitChangeMarkers(const ChangeMarkers& markers)
+{
+    m_gitChangeMarkers = markers;
+    std::sort(m_gitChangeMarkers.begin(), m_gitChangeMarkers.end());
+    Refresh(false);
+}
+
+void clEditor::ClearGitChangeMarkers()
+{
+    if (m_gitChangeMarkers.empty()) {
+        return;
+    }
+    m_gitChangeMarkers.clear();
+    Refresh(false);
+}
+
+std::pair<ChangeMarkers, ChangeMarkerColors> clEditor::GetGitChangeMarkers() const
+{
+    return {m_gitChangeMarkers, GetChangeMarkerColors()};
+}
+
+ChangeMarkerColors clEditor::GetChangeMarkerColors() const
+{
+    // VS Code default colours. Pick the dark set when the editor's default background is dark.
+    const wxColour bg = StyleGetBackground(wxSTC_STYLE_DEFAULT);
+    const int luminance = (bg.Red() * 299 + bg.Green() * 587 + bg.Blue() * 114) / 1000;
+    const bool dark = luminance < 128;
+
+    ChangeMarkerColors colors;
+    if (dark) {
+        colors.added = wxColour(0x81, 0xB8, 0x8B);
+        colors.modified = wxColour(0x75, 0xBE, 0xFF);
+        colors.deleted = wxColour(0xE5, 0x14, 0x00);
+    } else {
+        colors.added = wxColour(0x58, 0x7C, 0x0C);
+        colors.modified = wxColour(0x75, 0xBE, 0xFF);
+        colors.deleted = wxColour(0xC4, 0x2E, 0x2F);
+    }
+    return colors;
+}
+
+void clEditor::OnGitMarkersPaint(wxPaintEvent& event)
+{
+    // Note: the minimap (clStyledTextCtrlMiniMap::SetEdit) binds its own paint handler on this
+    // control. It is bound after this ctor, so it runs first and skips through to this handler.
+    // This handler must NOT call event.Skip() after drawing the markers below — doing so would
+    // let the default handler repaint the control and wipe the markers out. Do not "clean up"
+    // the missing Skip().
+    wxStyledTextCtrl::OnPaint(event);
+
+    if (m_gitChangeMarkers.empty()) {
+        return;
+    }
+
+    wxAutoBufferedPaintDC dc(this);
+    wxGCDC gcdc(dc);
+    DoDrawGitChangeMarkers(gcdc);
+}
+
+void clEditor::DoDrawGitChangeMarkers(wxDC& dc)
+{
+    const ChangeMarkerColors colors = GetChangeMarkerColors();
+    const int firstVisible = GetFirstVisibleLine();
+    const int lastVisible = firstVisible + LinesOnScreen();
+    const int width = FromDIP(3);
+
+    dc.SetPen(*wxTRANSPARENT_PEN);
+
+    for (const auto& marker : m_gitChangeMarkers) {
+        // The bar is pinned to the window's left edge (x = 0), in front of the fold / line
+        // numbers gutter — the VS Code position. The margins live inside the editor window
+        // (marginInside is hardcoded to true in this Scintilla), so the base paint always
+        // gives us a freshly painted gutter to draw on top of.
+        switch (marker.m_type) {
+        case ChangeType::Added:
+        case ChangeType::Modified: {
+            const int line = marker.m_line;
+            const int visible = VisibleFromDocLine(line);
+            if (visible == -1 || visible < firstVisible || visible > lastVisible) {
+                // folded away or outside the visible range
+                continue;
+            }
+            const wxColour& color = (marker.m_type == ChangeType::Added) ? colors.added : colors.modified;
+            dc.SetBrush(color);
+            const int y = PointFromPosition(PositionFromLine(line)).y;
+            dc.DrawRectangle(0, y, width, TextHeight(line));
+            break;
+        }
+        case ChangeType::Deleted: {
+            dc.SetBrush(colors.deleted);
+            const int barHeight = FromDIP(2);
+            int barY = 0;
+            if (marker.m_line == -1) {
+                // Deletion above the first line: draw near the top edge of line 0 (VS Code),
+                // but only while line 0 is on screen.
+                if (DocLineFromVisible(firstVisible) != 0) {
+                    continue;
+                }
+                barY = FromDIP(2);
+            } else {
+                const int visible = VisibleFromDocLine(marker.m_line);
+                if (visible == -1) {
+                    continue;
+                }
+                if (visible < firstVisible - 1 || visible > lastVisible) {
+                    continue;
+                }
+                // TextHeight() only covers the first visual line, so with word-wrap use the
+                // top of the next line for the deletion boundary.
+                const int next = marker.m_line + 1;
+                if (next < GetLineCount() && VisibleFromDocLine(next) != -1) {
+                    barY = PointFromPosition(PositionFromLine(next)).y - barHeight;
+                } else {
+                    const int y = PointFromPosition(PositionFromLine(marker.m_line)).y;
+                    barY = y + TextHeight(marker.m_line) - barHeight;
+                }
+            }
+            dc.DrawRectangle(0, barY, width, barHeight);
+            break;
+        }
+        }
+    }
+}
 
 void clEditor::DoEnsureCaretIsVisible(int pos, bool preserveSelection)
 {
@@ -5824,6 +5951,10 @@ void clEditor::UpdateViewContent(const wxString& fileContent, bool keepUndoHisto
     SetReadOnly(readOnly);
     // clear the modified lines
     m_modifiedLines.clear();
+
+    // The file content on disk changed: the current git markers are stale. They are
+    // re-computed when the wxEVT_FILE_LOADED event sent below reaches the git plugin.
+    ClearGitChangeMarkers();
 
     Colourise(0, wxNOT_FOUND);
 

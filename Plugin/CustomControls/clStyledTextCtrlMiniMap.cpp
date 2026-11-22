@@ -439,6 +439,65 @@ void clStyledTextCtrlMiniMap::DrawVisibleZone(wxDC& dc)
     dc.DrawRectangle(0, thumb.pos, GetClientSize().x, thumb.height);
 }
 
+void clStyledTextCtrlMiniMap::DrawChangeMarkers(wxDC& dc)
+{
+    if (m_changeMarkers.empty()) {
+        return;
+    }
+
+    const int firstVisible = GetFirstVisibleLine();
+    const int x = GetClientSize().x - FromDIP(3);
+    const int width = FromDIP(2);
+
+    dc.SetPen(*wxTRANSPARENT_PEN);
+
+    for (const auto& marker : m_changeMarkers) {
+        // Find the map line the marker belongs to. A document line hidden by a fold has no
+        // visible line at all (VisibleFromDocLine() returns -1) — skip it, otherwise the bar
+        // would be drawn at a negative y.
+        int visible = -1;
+        if (marker.m_line == -1) {
+            // Deletion above the first line: drawn only when line 0 itself is visible.
+            visible = VisibleFromDocLine(0);
+        } else {
+            visible = VisibleFromDocLine(marker.m_line);
+        }
+
+        if (visible == -1) {
+            continue;
+        }
+
+        const int y = (visible - firstVisible) * m_mapLineHeight;
+        if (y + m_mapLineHeight < 0 || y > GetClientSize().y) {
+            continue;
+        }
+
+        switch (marker.m_type) {
+        case ChangeType::Added:
+            dc.SetBrush(m_changeColourAdded);
+            dc.DrawRectangle(x, y, width, m_mapLineHeight);
+            break;
+        case ChangeType::Modified:
+            dc.SetBrush(m_changeColourModified);
+            dc.DrawRectangle(x, y, width, m_mapLineHeight);
+            break;
+        case ChangeType::Deleted: {
+            dc.SetBrush(m_changeColourDeleted);
+            // Short bar centered on the bottom edge of the line above the deletion (VS Code
+            // semantics). For the -1 sentinel, draw at the top edge of line 0.
+            int barY = 0;
+            if (marker.m_line == -1) {
+                barY = FromDIP(1);
+            } else {
+                barY = (visible + 1 - firstVisible) * m_mapLineHeight - FromDIP(1);
+            }
+            dc.DrawRectangle(x, barY, width, FromDIP(2));
+            break;
+        }
+        }
+    }
+}
+
 void clStyledTextCtrlMiniMap::OnMapPaint(wxPaintEvent& event)
 {
     if (!m_edit) {
@@ -451,13 +510,20 @@ void clStyledTextCtrlMiniMap::OnMapPaint(wxPaintEvent& event)
     // calling our DrawVisibleZone().
     wxStyledTextCtrl::OnPaint(event);
 
-    // While dragging the visible zone is shown in an overlay.
-    if (!IsDragging()) {
-        wxAutoBufferedPaintDC dc(this);
+    // The change markers are drawn outside of the !IsDragging() guard below:
+    // dragging refreshes the map (StartDragging()/DoDrag() -> SyncMapPosition()),
+    // and they must stay visible while the thumb is dragged. Only the thumb itself
+    // is shown in an overlay while dragging.
+    wxAutoBufferedPaintDC dc(this);
 
-        // We need to use wxGraphicsContext to draw the translucent
-        // rectangle.
-        wxGCDC gcdc(dc);
+    // We need to use wxGraphicsContext to draw the translucent
+    // rectangle.
+    wxGCDC gcdc(dc);
+
+    // Markers first, so that the thumb stays on top of them.
+    DrawChangeMarkers(gcdc);
+
+    if (!IsDragging()) {
         DrawVisibleZone(gcdc);
     }
 }

@@ -752,6 +752,16 @@ wxDECLARE_EXPORTED_EVENT(WXDLLIMPEXP_CL, wxEVT_BEFORE_EDITOR_SAVE, clCommandEven
 // Editor has been modified. Use event.GetFilename() to get the file name of the editor
 wxDECLARE_EXPORTED_EVENT(WXDLLIMPEXP_CL, wxEVT_EDITOR_MODIFIED, clCommandEvent);
 
+// Git change markers for a file have been updated (sent by the git plugin, consumed by the editor/minimap).
+// Event type: clCommandEvent
+// Payload:
+// - GetFileName(): absolute file path, normalized with FileUtils::RealPath()
+// - GetString(): JSON object: {"added":[...], "modified":[...], "deletedAfter":[...], "empty":bool}
+//   where the arrays hold 0-based document line numbers and "empty":true means "no markers, clear them".
+//   The arrays are independent: the same line may appear in added/modified and in deletedAfter.
+//   "deletedAfter" may contain -1, meaning "deletion above the first line".
+wxDECLARE_EXPORTED_EVENT(WXDLLIMPEXP_CL, wxEVT_GIT_FILE_CHANGES, clCommandEvent);
+
 // Event: clCommandEvent
 // Sent when clang code completion encountered an error
 // use: event.GetString() to get the error message

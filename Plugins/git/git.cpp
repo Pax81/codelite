@@ -32,6 +32,7 @@
 #include "Diff/clDiffFrame.h"
 #include "GitApplyPatchDlg.h"
 #include "GitBlamePage.h"
+#include "GitChangesProvider.h"
 #include "GitLocator.h"
 #include "GitStatusCode.hpp"
 #include "GitUserEmailDialog.h"
@@ -316,6 +317,17 @@ GitPlugin::GitPlugin(IManager* manager)
     GitEntry data;
     conf.ReadItem(data);
     m_configFlags = data.GetFlags();
+    m_showChangeMarkers = data.IsShowChangeMarkers();
+
+    // Git change markers in the editor and in the minimap
+    m_changesProvider = std::make_unique<GitChangesProvider>(this);
+    EventNotifier::Get()->Bind(wxEVT_FILE_LOADED, &GitPlugin::OnFileLoadedForMarkers, this);
+    EventNotifier::Get()->Bind(wxEVT_EDITOR_MODIFIED, &GitPlugin::OnEditorModifiedForMarkers, this);
+    EventNotifier::Get()->Bind(wxEVT_INIT_DONE, &GitPlugin::OnInitDoneForMarkers, this);
+    // wxEVT_GIT_CONFIG_CHANGED is a plain wxEventType (not a wxEventTypeTag), so the
+    // Connect() style must be used here — same as GitView does for the same event
+    EventNotifier::Get()->Connect(
+        wxEVT_GIT_CONFIG_CHANGED, wxCommandEventHandler(GitPlugin::OnGitConfigChanged), nullptr, this);
 }
 
 void GitPlugin::CreateToolBar(clToolBarGeneric* toolbar) { wxUnusedVar(toolbar); }
@@ -509,6 +521,14 @@ void GitPlugin::UnPlug()
     EventNotifier::Get()->Unbind(wxEVT_FILES_MODIFIED_REPLACE_IN_FILES, &GitPlugin::OnReplaceInFiles, this);
     EventNotifier::Get()->Unbind(wxEVT_SIDEBAR_SELECTION_CHANGED, &GitPlugin::OnSideBarPageChanged, this);
 
+    EventNotifier::Get()->Unbind(wxEVT_FILE_LOADED, &GitPlugin::OnFileLoadedForMarkers, this);
+    EventNotifier::Get()->Unbind(wxEVT_EDITOR_MODIFIED, &GitPlugin::OnEditorModifiedForMarkers, this);
+    EventNotifier::Get()->Unbind(wxEVT_INIT_DONE, &GitPlugin::OnInitDoneForMarkers, this);
+    EventNotifier::Get()->Disconnect(
+        wxEVT_GIT_CONFIG_CHANGED, wxCommandEventHandler(GitPlugin::OnGitConfigChanged), nullptr, this);
+    // joins the provider's worker thread (it must not post events after this point)
+    m_changesProvider.reset();
+
     /*Context Menu*/
     m_eventHandler->Disconnect(
         XRCID("git_add_file"), wxEVT_MENU, wxCommandEventHandler(GitPlugin::OnFileAddSelected), nullptr, this);
@@ -613,6 +633,11 @@ void GitPlugin::OnSettings(wxCommandEvent& e)
 
         m_pathGITExecutable = data.GetGITExecutablePath();
         m_pathGITKExecutable = data.GetGITKExecutablePath();
+
+        // The settings dialog may have turned the change markers off (also on the
+        // wxID_REFRESH early-return path of the dialog, which does not post
+        // wxEVT_GIT_CONFIG_CHANGED — handle the transition here in both cases)
+        DoUpdateChangeMarkersSetting(data.IsShowChangeMarkers());
 
         GIT_MESSAGE("git executable is now set to: %s", m_pathGITExecutable.c_str());
         GIT_MESSAGE("gitk executable is now set to: %s", m_pathGITKExecutable.c_str());
@@ -1071,6 +1096,10 @@ void GitPlugin::DoRefreshModifiedFiles()
 void GitPlugin::OnFileSaved(clCommandEvent& e)
 {
     e.Skip();
+    // GetFileName() is GetRemotePathOrLocal() — the provider normalizes it again
+    if (m_changesProvider) {
+        m_changesProvider->RequestRefresh(e.GetFileName());
+    }
     DoAnyFileModified();
 }
 
@@ -2002,6 +2031,11 @@ void GitPlugin::AddDefaultActions()
 
     ga.action = gitStatus;
     m_gitActionQueue.push_back(ga);
+
+    // The git state is about to change (status re-queued): the change markers may change too
+    if (m_changesProvider) {
+        m_changesProvider->OnGitStateChanged();
+    }
 }
 
 void GitPlugin::OnProgressTimer(wxTimerEvent& Event) {}
@@ -2131,6 +2165,10 @@ void GitPlugin::RefreshFileListView()
     ga.action = gitStatus;
     m_gitActionQueue.push_back(ga);
     ProcessGitActionQueue();
+
+    if (m_changesProvider) {
+        m_changesProvider->OnGitStateChanged();
+    }
 }
 
 void GitPlugin::DoShowDiffsForFiles(const wxArrayString& files, bool useFileAsBase)
@@ -2171,6 +2209,10 @@ void GitPlugin::ApplyPatch(const wxString& filename, const wxString& extraFlags)
     m_gitActionQueue.push_back(gaStatus);
 
     ProcessGitActionQueue();
+
+    if (m_changesProvider) {
+        m_changesProvider->OnGitStateChanged();
+    }
 }
 
 void GitPlugin::OnWorkspaceConfigurationChanged(wxCommandEvent& e)
@@ -2181,6 +2223,10 @@ void GitPlugin::OnWorkspaceConfigurationChanged(wxCommandEvent& e)
     gitAction gaStatus(gitStatus, "");
     m_gitActionQueue.push_back(gaStatus);
     ProcessGitActionQueue();
+
+    if (m_changesProvider) {
+        m_changesProvider->OnGitStateChanged();
+    }
 }
 
 bool GitPlugin::IsWorkspaceOpened() const { return !m_workspace_file.empty(); }
@@ -2815,6 +2861,13 @@ void GitPlugin::OnReplaceInFiles(clFileSystemEvent& event)
 void GitPlugin::OnEditorChanged(wxCommandEvent& event)
 {
     event.Skip();
+
+    // Refresh the git change markers of the newly activated editor (the path in GetString()
+    // is already RealPath-normalized)
+    if (m_changesProvider && !event.GetString().IsEmpty()) {
+        m_changesProvider->RequestRefresh(event.GetString());
+    }
+
     CHECK_ENABLED_RETURN();
     CHECK_VIEW_SHOWN();
 
@@ -2919,6 +2972,9 @@ void GitPlugin::OnEditorClosed(wxCommandEvent& event)
 
     IEditor* editor = (IEditor*)event.GetClientData();
     CHECK_PTR_RET(editor);
+    if (m_changesProvider) {
+        m_changesProvider->ForgetFile(editor->GetFileName().GetFullPath());
+    }
     m_blameMap.erase(editor->GetFileName().GetFullPath());
     m_lastBlameMessage.clear();
 }
@@ -2931,6 +2987,60 @@ void GitPlugin::OnGitActionDone(clSourceControlEvent& event)
     m_blameMap.clear();
     m_lastBlameMessage.clear();
     DoLoadBlameInfo(false);
+}
+
+void GitPlugin::OnFileLoadedForMarkers(clCommandEvent& e)
+{
+    e.Skip();
+    // This event fires on open **and** on external auto-reload — the only hook that keeps
+    // the markers in sync after a reload
+    if (m_changesProvider) {
+        m_changesProvider->RequestRefresh(e.GetFileName());
+    }
+}
+
+void GitPlugin::OnEditorModifiedForMarkers(clCommandEvent& e)
+{
+    e.Skip();
+    if (m_changesProvider) {
+        m_changesProvider->ScheduleRefresh(e.GetFileName());
+    }
+}
+
+void GitPlugin::OnInitDoneForMarkers(wxCommandEvent& e)
+{
+    e.Skip();
+    // Batch refresh at startup: split panes that never get "activated" need markers too.
+    // wxEVT_WORKSPACE_LOADED fires before the session editors are restored, the ctor far
+    // too early — INIT_DONE is the first point where all restored editors exist.
+    if (m_changesProvider) {
+        m_changesProvider->RefreshAllOpenEditors();
+    }
+}
+
+void GitPlugin::OnGitConfigChanged(wxCommandEvent& e)
+{
+    e.Skip();
+    clConfig conf("git.conf");
+    GitEntry data;
+    conf.ReadItem(data);
+    m_pathGITExecutable = data.GetGITExecutablePath();
+    DoUpdateChangeMarkersSetting(data.IsShowChangeMarkers());
+}
+
+void GitPlugin::DoUpdateChangeMarkersSetting(bool show)
+{
+    const bool wasOn = m_showChangeMarkers;
+    m_showChangeMarkers = show;
+    if (!m_changesProvider) {
+        return;
+    }
+    if (!show && wasOn) {
+        // bumps all revisions first, so no in-flight worker can re-paint the overlays
+        m_changesProvider->ClearAll();
+    } else if (show && !wasOn) {
+        m_changesProvider->RefreshAllOpenEditors();
+    }
 }
 
 IProcess* GitPlugin::AsyncRunGit(wxEvtHandler* handler,

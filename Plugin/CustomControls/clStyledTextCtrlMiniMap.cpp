@@ -530,6 +530,15 @@ void clStyledTextCtrlMiniMap::OnMapPaint(wxPaintEvent& event)
 
 void clStyledTextCtrlMiniMap::OnEditDestroy(wxWindowDestroyEvent& event)
 {
+    // wxWindowDestroyEvent is a command event, so it is propagated up to the editor when one of
+    // the windows contained in it is destroyed. Only disconnect from an editor that is going away
+    // itself: otherwise deleting a child window (e.g. the Vim plugin status bar, which is created
+    // with the editor as its parent) would leave this map with no document at all.
+    if (event.GetWindow() != static_cast<wxWindow*>(m_edit)) {
+        event.Skip();
+        return;
+    }
+
     SetEdit(nullptr);
 
     event.Skip();

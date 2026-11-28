@@ -34,11 +34,14 @@ public:
     bool HasTerminalPane() const { return m_terminal_pane != nullptr; }
 
     /**
-     * @brief Show the terminal page, creating the terminal pane on the first call.
+     * @brief Show the terminal page, creating the terminal pane on the first call and writing
+     * "terminal.in_secondary_sidebar" to true (RemoveTerminalPage() writes it to false).
      * Also shows the "Secondary Sidebar" pane and selects the page.
      * @param takeFocus Pass the focus to the terminal (if it has one)
      */
     void ShowTerminalPane(bool takeFocus);
+    /// Remove the terminal page (disables the terminal in the secondary side bar)
+    void RemoveTerminalPane();
 
 private:
     clSideBarCtrl* m_book{nullptr};

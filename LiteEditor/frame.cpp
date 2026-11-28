@@ -316,6 +316,7 @@ EVT_MENU(XRCID("prev_tab"), clMainFrame::OnPrevTab)
 EVT_MENU(XRCID("full_screen"), clMainFrame::OnShowFullScreen)
 EVT_MENU(XRCID("show_terminal_pane"), clMainFrame::OnShowBuiltInTerminal)
 EVT_MENU(XRCID("show_terminal_secondary_sidebar"), clMainFrame::OnShowTerminalSecondarySidebar)
+EVT_UPDATE_UI(XRCID("show_terminal_secondary_sidebar"), clMainFrame::OnShowTerminalSecondarySidebarUI)
 EVT_MENU(XRCID("show_nav_toolbar"), clMainFrame::OnShowNavBar)
 EVT_MENU(XRCID("toogle_main_toolbars"), clMainFrame::OnToggleMainTBars)
 EVT_MENU(XRCID("toogle_plugin_toolbars"), clMainFrame::OnTogglePluginTBars)
@@ -4649,22 +4650,20 @@ void clMainFrame::OnShowBuiltInTerminal(wxCommandEvent& e)
 void clMainFrame::OnShowTerminalSecondarySidebar(wxCommandEvent& e)
 {
     wxUnusedVar(e);
-    if (!m_secondary_sidebar->HasTerminalPane()) {
-        // First use: create the page, show the pane and select the page
-        m_secondary_sidebar->ShowTerminalPane(true);
-        clConfig::Get().Write("terminal.in_secondary_sidebar", true);
+    if (m_secondary_sidebar->HasTerminalPane()) {
+        // Toggle off: remove the terminal page (terminates its shell processes)
+        m_secondary_sidebar->RemoveTerminalPane();
         return;
     }
 
-    auto& mgr = ManagerST::Get()->GetPerspectiveManager();
-    if (mgr.IsPaneVisible(PANE_RIGHT_SIDEBAR)) {
-        // Hide the pane: the same behaviour as the status-bar toggle (the other pages of the side bar are hidden with
-        // it, the flag stays true)
-        clGetManager()->ShowPane(PANE_RIGHT_SIDEBAR, false);
-    } else {
-        // The page exists but the pane is hidden: show the pane and select the page
-        m_secondary_sidebar->ShowTerminalPane(true);
-    }
+    // Toggle on: create the page, show the pane and select the page (ShowTerminalPane() persists the flag)
+    m_secondary_sidebar->ShowTerminalPane(true);
+}
+
+void clMainFrame::OnShowTerminalSecondarySidebarUI(wxUpdateUIEvent& event)
+{
+    CHECK_SHUTDOWN();
+    event.Check(m_secondary_sidebar != nullptr && m_secondary_sidebar->HasTerminalPane());
 }
 
 void clMainFrame::OnShowFullScreen(wxCommandEvent& e)

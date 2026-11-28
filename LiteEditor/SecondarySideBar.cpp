@@ -76,10 +76,11 @@ void SecondarySideBar::ShowTerminalPane(bool takeFocus)
         m_book->AddPage(m_terminal_pane, kTerminalPageLabel, "console", true);
         m_book->Realize();
         m_book->GetSizer()->Layout();
-
-        // The terminal now lives in the secondary side bar: persist the flag (RemoveTerminalPage() clears it)
-        clConfig::Get().Write("terminal.in_secondary_sidebar", true);
     }
+
+    // The terminal now lives in the secondary side bar: persist the flag on every call, so that a stale "false" gets
+    // repaired when the page already exists (RemoveTerminalPage() writes "false")
+    clConfig::Get().Write("terminal.in_secondary_sidebar", true);
 
     int pos = m_book->GetPageIndex(m_terminal_pane);
     if (pos != wxNOT_FOUND) {
@@ -99,6 +100,10 @@ void SecondarySideBar::RemoveTerminalPane()
     }
     int pos = m_book->GetPageIndex(m_terminal_pane);
     if (pos == wxNOT_FOUND) {
+        // The page is gone while the pointer is still set (deleted outside of RemoveTerminalPage()): drop the stale
+        // pointer and flag, so that the next toggle creates a terminal instead of doing nothing
+        m_terminal_pane = nullptr;
+        clConfig::Get().Write("terminal.in_secondary_sidebar", false);
         return;
     }
     RemoveTerminalPage(pos);

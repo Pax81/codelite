@@ -6,12 +6,15 @@ include("${wxWidgets_USE_FILE}")
 file(GLOB_RECURSE SRC "*.cpp")
 # ReviewLoop (Agent Host) is a pure class that has no GUI: the tests build it from its source
 list(APPEND SRC "${CL_SRC_ROOT}/Plugins/AgentHost/ReviewLoop.cpp")
+# GitReposList (Git plugin) is a pure class as well: no GUI and no git process
+list(APPEND SRC "${CL_SRC_ROOT}/Plugins/git/git_repos_list.cpp")
 set(RES_FILES "")
 if(WIN32)
   set(RES_FILES "resources.rc")
 endif()
 add_executable(PluginTest ${SRC} ${RES_FILES})
-target_include_directories(PluginTest PRIVATE "${CL_SRC_ROOT}/Plugins/AgentHost")
+target_include_directories(PluginTest PRIVATE "${CL_SRC_ROOT}/Plugins/AgentHost"
+                                              "${CL_SRC_ROOT}/Plugins/git")
 
 target_link_libraries(PluginTest ${LINKER_OPTIONS} doctest libcodelite plugin)
 

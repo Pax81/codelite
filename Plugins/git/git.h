@@ -38,6 +38,7 @@
 #include "clResult.hpp"
 #include "clTabTogglerHelper.h"
 #include "cl_command_event.h"
+#include "git_repos_list.h"
 #include "gitentry.h"
 #include "gitui.hpp"
 #include "ieditor.h"
@@ -157,6 +158,12 @@ class GitPlugin : public IPlugin
     wxString m_pathGITKExecutable;
     wxString m_repositoryDirectory;
     wxString m_userEnteredRepositoryDirectory;
+    /// Repositories discovered in the workspace sub-directories. Empty when the scan is off
+    /// or for remote workspaces. m_repositoryDirectory stays the primary repo.
+    GitReposList m_repos;
+    /// True when the sub-directory repository scan is enabled for the current workspace
+    /// (the tri-state auto setting resolves to on only when the workspace root is not a repo)
+    bool m_subReposEnabled = false;
     wxString m_currentBranch;
     std::list<gitAction> m_gitActionQueue;
     wxTimer m_progressTimer;
@@ -231,7 +238,16 @@ private:
     void DoAddFiles(const wxArrayString& files);
     void DoResetFiles(const wxArrayString& files);
     void DoShowDiffsForFiles(const wxArrayString& files, bool useFileAsBase = false);
-    void DoSetRepoPath(const wxString& repo_path = wxEmptyString);
+    /// Selects the repository the plugin works with: explicit @p repo_path, else the
+    /// user-entered path, else the result of the upward FindRepositoryRoot() search, else
+    /// the shallowest repository discovered by the sub-directory scan (m_repos).
+    /// @p refreshQueue is false when the caller primes the git action queue itself
+    /// (InitDefaults()), so a workspace load does not queue the default batch twice
+    void DoSetRepoPath(const wxString& repo_path = wxEmptyString, bool refreshQueue = true);
+    /// Re-runs the sub-directory repository scan for the current workspace into m_repos and
+    /// updates m_subReposEnabled (git.conf ScanSubRepos / SubReposDepth). Skipped for
+    /// remote workspaces. Must run before DoSetRepoPath()
+    void DoScanSubRepos();
     void DoRecoverFromGitCommandError(bool clear_queue = true);
     void DoLoadBlameInfo(bool clearCache);
     void DoUpdateBlameInfo(const wxString& info, const wxString& fullpath);

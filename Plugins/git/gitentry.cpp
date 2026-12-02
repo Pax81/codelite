@@ -394,6 +394,48 @@ void GitEntry::SetProjectUserEnteredRepoPath(const wxString& repoPath, const wxS
     workspace.SetProjectUserEnteredRepoPath(projectName, repoPath);
 }
 
+GitWorkspace& GitEntry::GetWorkspaceEntry(const wxString& workspaceName)
+{
+    wxASSERT(!workspaceName.empty());
+    auto iter = m_workspacesMap.find(workspaceName);
+    if (iter == m_workspacesMap.end()) {
+        iter = m_workspacesMap.insert(std::make_pair(workspaceName, GitWorkspace(workspaceName))).first;
+    }
+    return iter->second;
+}
+
+wxString GitEntry::GetScanSubRepos(const wxString& workspaceName)
+{
+    if (workspaceName.empty()) {
+        return wxEmptyString; // auto
+    }
+    return GetWorkspaceEntry(workspaceName).GetScanSubRepos();
+}
+
+void GitEntry::SetScanSubRepos(const wxString& workspaceName, const wxString& value)
+{
+    if (workspaceName.empty()) {
+        return;
+    }
+    GetWorkspaceEntry(workspaceName).SetScanSubRepos(value);
+}
+
+int GitEntry::GetSubReposDepth(const wxString& workspaceName)
+{
+    if (workspaceName.empty()) {
+        return 3;
+    }
+    return GetWorkspaceEntry(workspaceName).GetSubReposDepth();
+}
+
+void GitEntry::SetSubReposDepth(const wxString& workspaceName, int depth)
+{
+    if (workspaceName.empty()) {
+        return;
+    }
+    GetWorkspaceEntry(workspaceName).SetSubReposDepth(depth);
+}
+
 void GitCommandsEntries::FromJSON(const JSONItem& json)
 {
     m_commands.clear();
@@ -442,6 +484,8 @@ void GitWorkspace::FromJSON(const JSONItem& json)
     SetWorkspaceName(json.namedObject("m_workspaceName").toString());
     m_projectData = json.namedObject("m_projectData").toStringMap();
     m_userEnteredRepoPath = json.namedObject("m_userEnteredRepoPath").toStringMap();
+    m_scanSubRepos = json.namedObject("ScanSubRepos").toString();
+    m_subReposDepth = json.namedObject("SubReposDepth").toInt(m_subReposDepth);
 }
 
 void GitWorkspace::ToJSON(JSONItem& arr) const
@@ -451,6 +495,8 @@ void GitWorkspace::ToJSON(JSONItem& arr) const
         json.addProperty("m_workspaceName", GetWorkspaceName());
         json.addProperty("m_projectData", m_projectData);
         json.addProperty("m_userEnteredRepoPath", m_userEnteredRepoPath);
+        json.addProperty("ScanSubRepos", m_scanSubRepos);
+        json.addProperty("SubReposDepth", m_subReposDepth);
         arr.arrayAppend(std::move(json));
     }
 }

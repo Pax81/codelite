@@ -62,6 +62,7 @@
 #include "terminal_view.h"
 #include "workspace.h"
 
+#include <algorithm>
 #include <unordered_set>
 #include <wx/ffile.h>
 #include <wx/msgdlg.h>
@@ -579,8 +580,50 @@ TerminalHost* GitPlugin::GetOrCreateGitTerminal()
     return terminal;
 }
 
-void GitPlugin::DoSetRepoPath(const wxString& repo_path)
+void GitPlugin::DoScanSubRepos()
 {
+    m_repos.Clear();
+    m_subReposEnabled = false;
+
+    // Remote workspaces stay on the single-repo (codelite-remote) code path
+    if (m_isRemoteWorkspace || !IsWorkspaceOpened()) {
+        return;
+    }
+
+    clConfig conf("git.conf");
+    GitEntry data;
+    conf.ReadItem(data);
+
+    const wxString workspaceName = m_mgr->GetWorkspace()->GetWorkspaceFileName().GetName();
+    const wxString setting = data.GetScanSubRepos(workspaceName);
+
+    // Tri-state setting, stored per workspace:
+    // "" = auto — off when the workspace root is a repo (today's behavior), on when it is
+    // not (otherwise the plugin would stay dead); "true" / "false" = forced
+    const wxFileName rootGit(GetDirFromPath(m_workspace_file), ".git");
+    const bool rootIsRepo =
+        wxFileName::DirExists(rootGit.GetFullPath()) || wxFileName::FileExists(rootGit.GetFullPath());
+
+    bool scan = !rootIsRepo;
+    if (setting.IsSameAs("true", false)) {
+        scan = true;
+    } else if (setting.IsSameAs("false", false)) {
+        scan = false;
+    }
+
+    m_subReposEnabled = scan;
+    if (!scan) {
+        return;
+    }
+
+    int depth = data.GetSubReposDepth(workspaceName);
+    depth = std::max(0, std::min(depth, 10));
+    m_repos.Discover(GetDirFromPath(m_workspace_file), depth);
+}
+
+void GitPlugin::DoSetRepoPath(const wxString& repo_path, bool refreshQueue)
+{
+    const wxString previousRepo = m_repositoryDirectory;
     m_repositoryDirectory.clear();
     if (repo_path.empty()) {
         if (!m_userEnteredRepositoryDirectory.empty()) {
@@ -592,14 +635,42 @@ void GitPlugin::DoSetRepoPath(const wxString& repo_path)
         m_repositoryDirectory = repo_path;
     }
 
+    // Fallback: no user-entered path and no repository above the workspace — use the
+    // shallowest repository discovered in the workspace sub-directories. Must run before
+    // m_isEnabled is computed below. The m_isRemoteWorkspace guard keeps a local path out
+    // of the remote flow even if a future caller forgets that m_repos stays empty there
+    bool repoFromScan = false;
+    if (m_repositoryDirectory.empty() && m_subReposEnabled && !m_isRemoteWorkspace) {
+        m_repositoryDirectory = m_repos.ShallowestRepo();
+        repoFromScan = !m_repositoryDirectory.empty();
+    }
+
     m_isEnabled = !m_repositoryDirectory.empty();
     CHECK_ENABLED_RETURN();
+
+    // Keep the primary repository in the scan list, so that GitReposList::RepoFor()
+    // resolves files under a user-entered path too (deduplicated when it came from the
+    // scan). Remote workspaces stay on the single-repo path: their m_repos stays empty
+    if (!m_isRemoteWorkspace) {
+        m_repos.Add(m_repositoryDirectory);
+    }
+
+    if (repoFromScan && m_console && m_repositoryDirectory != previousRepo) {
+        // The still-unrouted whole-workspace commands run against this repository: name it
+        // in the git console instead of acting on it silently. InitDefaults() re-enters this
+        // method with the same outcome, so report only when the auto-selected repo actually
+        // changed — otherwise a workspace load would print the line twice
+        GIT_MESSAGE(
+            "git repository auto-selected from the workspace sub-directories: %s", m_repositoryDirectory.c_str());
+    }
 
     const wxBitmap& bmp = clGetManager()->GetStdIcons()->LoadBitmap("git");
     clGetManager()->GetStatusBar()->SetSourceControlBitmap(
         bmp, m_currentBranch, "Git", _("Using git\nClick to open the git view"));
-    AddDefaultActions();
-    ProcessGitActionQueue();
+    if (refreshQueue) {
+        AddDefaultActions();
+        ProcessGitActionQueue();
+    }
 }
 
 void GitPlugin::OnSettings(wxCommandEvent& e)
@@ -1154,6 +1225,9 @@ void GitPlugin::OnWorkspaceLoaded(clWorkspaceEvent& e)
     m_isRemoteWorkspace = e.IsRemote();
     m_remoteWorkspaceAccount = e.GetRemoteAccount();
     StartCodeLiteRemote();
+    // Scan for repositories in sub-directories *before* selecting the repository: DoSetRepoPath()
+    // falls back to the shallowest discovered repo when the root has none
+    DoScanSubRepos();
     DoSetRepoPath();
     InitDefaults();
     RefreshFileListView();
@@ -1981,19 +2055,23 @@ void GitPlugin::InitDefaults()
     conf.Save();
 
     if (IsWorkspaceOpened()) {
-        m_repositoryDirectory = GetRepositoryPath();
-
         // Load any unusual git-repo path
-        wxString projectNameHash, UserEnteredRepoPath;
+        wxString projectNameHash;
         if (!m_isRemoteWorkspace) {
             wxString workspaceName = m_mgr->GetWorkspace()->GetWorkspaceFileName().GetName();
             wxString projectName = m_mgr->GetWorkspace()->GetActiveProjectName();
             if (!workspaceName.empty() && !projectName.empty()) {
                 projectNameHash << workspaceName << '-' << projectName;
                 m_userEnteredRepositoryDirectory = data.GetProjectUserEnteredRepoPath(projectNameHash);
-                m_repositoryDirectory = m_userEnteredRepositoryDirectory;
             }
         }
+
+        // Route through DoSetRepoPath(): writing m_repositoryDirectory directly used to wipe
+        // the repository the sub-repos fallback has just auto-selected (the user-entered path
+        // is empty for every project that never set one). With refreshQueue = false the
+        // default batch is not queued a second time here — OnWorkspaceLoaded() has primed it
+        // through its own DoSetRepoPath() call right before this method
+        DoSetRepoPath(m_userEnteredRepositoryDirectory, /*refreshQueue=*/false);
     } else {
         DoCleanup();
     }
@@ -2002,7 +2080,8 @@ void GitPlugin::InitDefaults()
     m_console->AddLine("Initializing git...");
     gitAction ga(gitListAll, wxT(""));
     m_gitActionQueue.push_back(ga);
-    AddDefaultActions();
+    // No AddDefaultActions() here: it is queued once by DoSetRepoPath(). ProcessGitActionQueue()
+    // is a no-op while a process is running, and restarts the queue if it has drained
     ProcessGitActionQueue();
 }
 
@@ -2058,6 +2137,11 @@ void GitPlugin::OnWorkspaceClosed(clWorkspaceEvent& e)
 {
     e.Skip();
     m_isEnabled = false;
+    // Clear the discovered repositories on workspace close only, never in DoCleanup():
+    // OnActiveProjectChanged() calls DoCleanup() and the DoSetRepoPath() fallback needs the
+    // scan list to re-select a repository after the project switch
+    m_repos.Clear();
+    m_subReposEnabled = false;
     m_blameMap.clear();
     WorkspaceClosed();
     m_lastBlameMessage.clear();
@@ -2074,7 +2158,8 @@ void GitPlugin::DoCleanup()
 {
     m_isEnabled = false;
     m_gitActionQueue.clear();
-    m_repositoryDirectory.Clear();
+    m_repositoryDirectory.Clear(); // note: m_repos (the sub-directory scan) is cleared on
+                                   // workspace close only — see OnWorkspaceClosed()
     m_remotes.Clear();
     m_localBranchList.Clear();
     m_remoteBranchList.Clear();

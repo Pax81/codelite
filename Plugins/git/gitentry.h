@@ -115,6 +115,16 @@ public:
     const wxString GetProjectUserEnteredRepoPath(const wxString& projectName);
     void SetProjectUserEnteredRepoPath(const wxString& projectName, const wxString& userEnteredRepoPath);
 
+    /// Tri-state "scan the workspace for git repositories in sub-directories" setting:
+    /// "" = auto (off when the workspace root is a repo, on when it is not), "true" /
+    /// "false" = forced. Stored as a string, since a git.conf bool cannot express "auto"
+    const wxString& GetScanSubRepos() const { return m_scanSubRepos; }
+    void SetScanSubRepos(const wxString& scanSubRepos) { m_scanSubRepos = scanSubRepos; }
+
+    /// Max sub-folder depth of the repository scan (default 3)
+    int GetSubReposDepth() const { return m_subReposDepth; }
+    void SetSubReposDepth(int depth) { m_subReposDepth = depth; }
+
     void FromJSON(const JSONItem& json);
     void ToJSON(JSONItem& arr) const;
 
@@ -122,6 +132,8 @@ protected:
     wxString m_name;
     wxStringMap_t m_projectData;
     wxStringMap_t m_userEnteredRepoPath;
+    wxString m_scanSubRepos;
+    int m_subReposDepth = 3;
 };
 
 using GitWorkspaceMap_t = std::unordered_map<wxString, GitWorkspace>;
@@ -251,6 +263,18 @@ public:
 
     wxString GetProjectUserEnteredRepoPath(const wxString& nameHash);
     void SetProjectUserEnteredRepoPath(const wxString& userEnteredRepoPath, const wxString& nameHash);
+
+    /// Access (creating it when needed) the per-workspace settings entry. The scan
+    /// settings below are stored **per workspace**, not per workspace + project hash:
+    /// the active project can change during a session, while scanning sub-repos is a
+    /// property of the workspace
+    GitWorkspace& GetWorkspaceEntry(const wxString& workspaceName);
+    /// Tri-state scan setting: "" = auto, "true" / "false" = forced
+    wxString GetScanSubRepos(const wxString& workspaceName);
+    void SetScanSubRepos(const wxString& workspaceName, const wxString& value);
+    /// Max sub-folder depth of the repository scan (default 3)
+    int GetSubReposDepth(const wxString& workspaceName);
+    void SetSubReposDepth(const wxString& workspaceName, int depth);
 
     void FromJSON(const JSONItem& json) override;
     JSONItem ToJSON() const override;

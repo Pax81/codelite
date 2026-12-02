@@ -75,17 +75,23 @@ class GitClientData
 {
     wxString m_path;
     eGitFile m_kind;
+    wxString m_repo;
 
 public:
-    GitClientData(const wxString& path, eGitFile kind)
+    /// @p path is **absolute**, @p repo is the repository that owns the row — a multi-repo
+    /// workspace mixes rows of every repository in the lists, so every handler must act on
+    /// the owning repository rather than on the primary one
+    GitClientData(const wxString& path, eGitFile kind, const wxString& repo)
         : m_path(path)
         , m_kind(kind)
+        , m_repo(repo)
     {
     }
     virtual ~GitClientData() = default;
 
     const wxString& GetPath() const { return m_path; }
     eGitFile GetKind() const { return m_kind; }
+    const wxString& GetRepo() const { return m_repo; }
 };
 
 wxVariant MakeFileBitmapLabel(const wxString& filename)
@@ -110,16 +116,9 @@ struct ToolBarItem {
 };
 
 struct GitFileEntry {
-    wxString path;
-    wxString fullname;
-    wxString prefix; // entry type (modified, new, etc)
-
-    GitFileEntry(const wxString& rawpath, const wxString& prefix, const wxString& repopath)
-        : path(rawpath)
-        , prefix(prefix)
-    {
-        fullname = rawpath.AfterLast('/');
-    }
+    wxString path;    ///< path as printed by git, relative to its own repository (the label)
+    wxString absPath; ///< @ref path resolved against the repository it belongs to (the data)
+    wxString prefix;  ///< entry type (modified, new, etc)
 };
 
 void DeleteAllItems(wxDataViewListCtrl* list)
@@ -327,13 +326,18 @@ void GitView::OnConfigurationChanged(wxCommandEvent& e)
     m_isVerbose = (data.GetFlags() & GitEntry::VerboseLog);
 }
 
-void GitView::UpdateTreeView(const wxString& output)
+void GitView::UpdateTreeView(const wxString& repoPath, const wxString& output, bool clearFirst)
 {
-    Clear();
+    if (clearFirst) {
+        Clear();
+    }
     wxVector<wxVariant> cols;
     wxArrayString files = ::wxStringTokenize(output, "\n\r", wxTOKEN_STRTOK);
 
-    // parse the output
+    // parse the output — @p output is the `git status -s` of one repository, so the paths are
+    // relative to @p repoPath. Each row stores the absolute path plus the owning repository
+    // (GitClientData), which is what lets the handlers below act on the right repo when the
+    // lists mix rows of several repositories
     std::vector<GitFileEntry> lines;
     lines.reserve(files.size());
 
@@ -351,7 +355,14 @@ void GitView::UpdateTreeView(const wxString& output)
             // a directory
             continue;
 
-        GitFileEntry entry(filename, prefix, m_git->GetRepositoryPath());
+        GitFileEntry entry;
+        entry.path = filename;
+        entry.prefix = prefix;
+
+        wxFileName fname(filename);
+        fname.MakeAbsolute(repoPath);
+        entry.absPath = fname.GetFullPath(wxPATH_UNIX);
+
         lines.push_back(entry);
     }
 
@@ -363,7 +374,6 @@ void GitView::UpdateTreeView(const wxString& output)
     std::sort(lines.begin(), lines.end(), std::move(sort_cb));
 
     for (const auto& d : lines) {
-        wxString filename = d.fullname;
         wxChar chX = d.prefix[0];
 
         wxBitmap statusBmp;
@@ -395,13 +405,13 @@ void GitView::UpdateTreeView(const wxString& output)
             // untracked
             cols.clear();
             cols.push_back(MakeStdFileBitmapLabel(d.path));
-            m_dvListCtrlUnversioned->AppendItem(cols, (wxUIntPtr) new GitClientData(d.path, kind));
+            m_dvListCtrlUnversioned->AppendItem(cols, (wxUIntPtr) new GitClientData(d.absPath, kind, repoPath));
         } else {
             // modified
             cols.clear();
             cols.push_back(wxString() << chX);
             cols.push_back(MakeStdFileBitmapLabel(d.path));
-            m_dvListCtrl->AppendItem(cols, (wxUIntPtr) new GitClientData(d.path, kind));
+            m_dvListCtrl->AppendItem(cols, (wxUIntPtr) new GitClientData(d.absPath, kind, repoPath));
         }
     }
 
@@ -540,7 +550,7 @@ void GitView::OnFileActivated(wxDataViewEvent& event)
         files.push_back(gcd->GetPath());
         m_git->ShowDiff(files);
     } else {
-        m_git->ShowExternalDiff(gcd->GetPath(), difftool);
+        m_git->ShowExternalDiff(gcd->GetPath(), difftool, gcd->GetRepo());
     }
 }
 
@@ -708,6 +718,7 @@ void GitView::OnUnversionedFileContextMenu(wxDataViewEvent& event)
 
 wxArrayString GitView::GetSelectedModifiedFiles() const
 {
+    // The returned paths are **absolute** (GitClientData::GetPath())
     if (m_dvListCtrl->GetSelectedItemsCount() == 0) {
         return {};
     }
@@ -732,6 +743,7 @@ wxArrayString GitView::GetSelectedModifiedFiles() const
 
 wxArrayString GitView::GetSelectedUnversionedFiles() const
 {
+    // The returned paths are **absolute** (GitClientData::GetPath())
     if (m_dvListCtrlUnversioned->GetSelectedItemsCount() == 0) {
         return wxArrayString();
     }
@@ -808,6 +820,9 @@ void GitView::ShowLog()
 
 wxString GitView::GetPrompt() const
 {
+    // The console prompt names the **primary** repository also in a multi-repository
+    // workspace: the still-unrouted whole-workspace commands (pull / push / commit) run there
+    // until the whole-repo actions phase (multi-repo Phase 5)
     wxString prompt_str = m_git->GetRepositoryPath();
 #ifndef __WXMSW__
     wxString home_dir = ::wxGetHomeDir();

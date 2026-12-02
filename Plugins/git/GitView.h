@@ -45,7 +45,14 @@ public:
     void AddLine(const wxString& line);
     void PrintPrompt();
     bool IsVerbose() const;
-    void UpdateTreeView(const wxString& output);
+    /**
+     * @brief rebuild the modified/unversioned file lists from the `git status -s` output of
+     * one repository. @p repoPath is the repository @p output came from — every row carries
+     * it (GitClientData) together with an absolute path, so the row handlers act on the
+     * owning repository, not on the primary one. @p clearFirst must be true for the first
+     * repository of a refresh batch, false to append the following ones
+     */
+    void UpdateTreeView(const wxString& repoPath, const wxString& output, bool clearFirst = true);
 
     /**
      * @brief return true if there are any deleted/new/modified items

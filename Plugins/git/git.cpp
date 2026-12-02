@@ -63,6 +63,7 @@
 #include "workspace.h"
 
 #include <algorithm>
+#include <iterator>
 #include <unordered_set>
 #include <wx/ffile.h>
 #include <wx/msgdlg.h>
@@ -84,6 +85,35 @@
 
 namespace
 {
+/// Shared implementation of GitPlugin::GroupFilesByRepo() / GroupFilesByRepoOrFolder():
+/// @p folderFallback is the working directory used for paths that no registered repository
+/// owns — empty drops them, otherwise each such file groups under its own folder
+std::vector<std::pair<wxString, wxArrayString>> GroupPathsByOwner(
+    const wxArrayString& absPaths, const std::function<wxString(const wxString&)>& ownerOf, bool folderFallback)
+{
+    std::vector<std::pair<wxString, wxArrayString>> groups;
+    for (const wxString& path : absPaths) {
+        wxString group = ownerOf(path);
+        if (group.empty()) {
+            if (!folderFallback) {
+                // no repository owns this file: drop it rather than running the command
+                // against the shallowest repository, which would silently act on the wrong one
+                continue;
+            }
+            // run the command from the file's own folder — git walks up and finds the
+            // repository itself, the same idea as the folder context menu
+            group = wxFileName(path).GetPath(wxPATH_UNIX);
+        }
+        auto it = std::find_if(groups.begin(), groups.end(), [&group](const auto& g) { return g.first == group; });
+        if (it == groups.end()) {
+            groups.emplace_back(group, wxArrayString{});
+            it = std::prev(groups.end());
+        }
+        it->second.push_back(path);
+    }
+    return groups;
+}
+
 wxString GetDirFromPath(const wxString& path)
 {
     wxString p = path;
@@ -93,6 +123,53 @@ wxString GetDirFromPath(const wxString& path)
 const wxString kGitTerminalTitle = _("Git");
 // The file watcher checks the files every 500 ms: a stream of file events is over when none comes for this long
 constexpr int kFileEventsQuietPeriodMs = 1500;
+
+/// A quoted file path relative to the repository that owns it. Commands routed to a specific
+/// repository get repo-relative arguments and run with that repository as working directory
+/// (the git blame conversion is the original pattern)
+wxString MakeQuotedRelative(const wxString& absPath, const wxString& repoRoot)
+{
+    wxFileName fn(absPath);
+    fn.MakeRelativeTo(repoRoot);
+    wxString rel = fn.GetFullPath(wxPATH_UNIX);
+    StringUtils::WrapWithQuotes(rel);
+    return rel;
+}
+
+/// The real git directory of a repository: `<repo>/.git` for a regular repository, and the
+/// path stored in the one-line `gitdir: <path>` .git **file** of a worktree or submodule —
+/// index.lock and friends live there in both cases
+wxString ResolveGitDir(const wxString& repoRoot)
+{
+    if (repoRoot.empty()) {
+        return wxEmptyString;
+    }
+    const wxFileName gitEntry(repoRoot, wxT(".git"));
+    if (wxFileName::DirExists(gitEntry.GetFullPath())) {
+        return gitEntry.GetFullPath();
+    }
+    if (wxFileName::FileExists(gitEntry.GetFullPath())) {
+        wxFFile f(gitEntry.GetFullPath(), "r");
+        if (f.IsOpened()) {
+            wxString content;
+            f.ReadAll(&content);
+            wxString gitdir = content.BeforeFirst('\n').Trim(false).Trim(true);
+            if (gitdir.StartsWith(wxT("gitdir:"))) {
+                gitdir = gitdir.AfterFirst(':').Trim(false).Trim(true);
+                if (!gitdir.empty()) {
+                    gitdir.Replace("\\", "/");
+                    wxFileName gd(gitdir);
+                    if (!gd.IsAbsolute()) {
+                        gd = wxFileName(repoRoot, gitdir);
+                        gd.Normalize();
+                    }
+                    return gd.GetFullPath(wxPATH_UNIX);
+                }
+            }
+        }
+    }
+    return gitEntry.GetFullPath();
+}
 
 class MockProcess : public IProcess
 {
@@ -574,6 +651,9 @@ TerminalHost* GitPlugin::GetOrCreateGitTerminal()
 #endif
 
         auto* manager = clGetManager()->GetTerminalManager();
+        // The git terminal opens at the primary repository. Multi-repo: until the
+        // whole-workspace actions are routed to the current repository (multi-repo Phase 5),
+        // this is the same behavior as before
         terminal =
             manager->AddTerminal(manager->GetDefaultShell(), m_repositoryDirectory, account_info, kGitTerminalTitle);
     }
@@ -646,12 +726,16 @@ void GitPlugin::DoSetRepoPath(const wxString& repo_path, bool refreshQueue)
     }
 
     m_isEnabled = !m_repositoryDirectory.empty();
-    CHECK_ENABLED_RETURN();
-
-    // Keep the primary repository in the scan list, so that GitReposList::RepoFor()
-    // resolves files under a user-entered path too (deduplicated when it came from the
-    // scan). Remote workspaces stay on the single-repo path: their m_repos stays empty
-    if (!m_isRemoteWorkspace) {
+    // Note: no CHECK_ENABLED_RETURN() here. Every re-entry point (OnWorkspaceLoaded(),
+    // OnActiveProjectChanged(), OnSettings(), InitDefaults()) relies on this method to
+    // converge on the same enable state — including the "nothing was found" case, which has
+    // to reset m_isEnabled and the status bar instead of leaving stale values behind. The
+    // queueing below is safe with an empty repository: ProcessGitActionQueue() drops actions
+    // while no repository is set
+    if (!m_repositoryDirectory.empty() && !m_isRemoteWorkspace) {
+        // Keep the primary repository in the scan list, so that GitReposList::RepoFor()
+        // resolves files under a user-entered path too (deduplicated when it came from the
+        // scan). Remote workspaces stay on the single-repo path: their m_repos stays empty
         m_repos.Add(m_repositoryDirectory);
     }
 
@@ -664,9 +748,15 @@ void GitPlugin::DoSetRepoPath(const wxString& repo_path, bool refreshQueue)
             "git repository auto-selected from the workspace sub-directories: %s", m_repositoryDirectory.c_str());
     }
 
-    const wxBitmap& bmp = clGetManager()->GetStdIcons()->LoadBitmap("git");
-    clGetManager()->GetStatusBar()->SetSourceControlBitmap(
-        bmp, m_currentBranch, "Git", _("Using git\nClick to open the git view"));
+    if (m_isEnabled) {
+        const wxBitmap& bmp = clGetManager()->GetStdIcons()->LoadBitmap("git");
+        clGetManager()->GetStatusBar()->SetSourceControlBitmap(
+            bmp, m_currentBranch, "Git", _("Using git\nClick to open the git view"));
+    } else {
+        // git is off for this workspace / project: drop any stale branch icon
+        clGetManager()->GetStatusBar()->SetSourceControlBitmap(
+            wxNullBitmap, wxEmptyString, wxEmptyString, wxEmptyString);
+    }
     if (refreshQueue) {
         AddDefaultActions();
         ProcessGitActionQueue();
@@ -734,23 +824,18 @@ void GitPlugin::OnFileAddSelected(wxCommandEvent& e)
     // Make the git console visible
     m_mgr->ShowManagementWindow(GIT_TAB_NAME, true);
 
-    wxString workingDir = wxFileName(files.Item(0)).GetPath(wxPATH_UNIX);
-    if (!GetRepositoryPath().empty()) {
-        workingDir = GetRepositoryPath();
-    }
-
-    // Prepare the command:
-    // git add --no-pager
-    wxString cmd = "add";
-    for (wxFileName fn : files) {
-        fn.MakeRelativeTo(workingDir);
-        wxString filename = fn.GetFullPath(wxPATH_UNIX);
-        StringUtils::WrapWithQuotes(filename);
-        cmd << " " << filename;
-    }
-
+    // git add cannot cross repository boundaries: run it once per repository that owns at
+    // least one of the selected files, with paths relative to that repository
     wxString commandOutput;
-    DoExecuteCommandSync(cmd, &commandOutput, workingDir);
+    for (const auto& group : GroupFilesByRepoOrFolder(files)) {
+        wxString cmd = "add";
+        for (const wxString& file : group.second) {
+            cmd << " " << MakeQuotedRelative(file, group.first);
+        }
+        wxString output;
+        DoExecuteCommandSync(cmd, &output, group.first);
+        commandOutput << output;
+    }
     GetConsole()->AddText(commandOutput);
     RefreshFileListView();
 }
@@ -764,31 +849,29 @@ void GitPlugin::OnFileDiffSelected(wxCommandEvent& e)
     if (files.IsEmpty())
         return;
 
-    wxString workingDir = wxFileName(files.Item(0)).GetPath(wxPATH_UNIX);
-    if (!GetRepositoryPath().empty()) {
-        workingDir = GetRepositoryPath();
-    }
-
     // Make the git console visible
     m_mgr->ShowManagementWindow(GIT_TAB_NAME, true);
 
     for (const wxString& filename : files) {
+        // The diff runs inside the repository that owns the file — not always the primary one
+        wxString repo = RepoRootForFile(filename);
+        if (repo.empty()) {
+            // the plugin knows no repository for this file: run the command from the file's
+            // own folder and let git locate the repository itself — the fallback this handler
+            // used before the multi-repo routing
+            repo = wxFileName(filename).GetPath(wxPATH_UNIX);
+        }
+
         // Prepare the command:
-        // git add --no-pager
+        // git show HEAD:<path relative to its own repository>
         wxString cmd = "show HEAD:";
-
-        wxFileName fn(filename);
-        fn.MakeRelativeTo(workingDir);
-        wxString filenameEscaped = fn.GetFullPath(wxPATH_UNIX);
-
-        StringUtils::WrapWithQuotes(filenameEscaped);
-        cmd << filenameEscaped;
+        cmd << MakeQuotedRelative(filename, repo);
 
         // We need to run this command per file
         wxString commandOutput;
-        DoExecuteCommandSync(cmd, &commandOutput);
+        DoExecuteCommandSync(cmd, &commandOutput, repo);
         if (!commandOutput.IsEmpty()) {
-            DoShowDiffViewer(commandOutput, filename);
+            DoShowDiffViewer(commandOutput, filename, repo);
         }
     }
 }
@@ -805,23 +888,18 @@ void GitPlugin::OnFileResetSelected(wxCommandEvent& e)
     // Make the git console visible
     m_mgr->ShowManagementWindow(GIT_TAB_NAME, true);
 
-    wxString workingDir = wxFileName(files.Item(0)).GetPath(wxPATH_UNIX);
-    if (!GetRepositoryPath().empty()) {
-        workingDir = GetRepositoryPath();
-    }
-
-    // Prepare the command:
-    // git add --no-pager
-    wxString cmd = "checkout";
-    for (wxFileName fn : files) {
-        fn.MakeRelativeTo(workingDir);
-        wxString filename = fn.GetFullPath(wxPATH_UNIX);
-        StringUtils::WrapWithQuotes(filename);
-        cmd << " " << filename;
-    }
-
+    // git checkout cannot cross repository boundaries: reset once per repository that owns
+    // at least one of the selected files, with paths relative to that repository
     wxString commandOutput;
-    DoExecuteCommandSync(cmd, &commandOutput, workingDir);
+    for (const auto& group : GroupFilesByRepoOrFolder(files)) {
+        wxString cmd = "checkout";
+        for (const wxString& file : group.second) {
+            cmd << " " << MakeQuotedRelative(file, group.first);
+        }
+        wxString output;
+        DoExecuteCommandSync(cmd, &output, group.first);
+        commandOutput << output;
+    }
     GetConsole()->AddText(commandOutput);
 
     // Reload externally modified files
@@ -934,7 +1012,9 @@ void GitPlugin::OnCommit(wxCommandEvent& event)
 {
     wxUnusedVar(event);
 
-    // Check for existing git index lock file which indicates another git process is running
+    // Check for existing git index lock file which indicates another git process is running.
+    // The commit still targets the primary repository until CurrentRepoRoot() takes over in
+    // the whole-repo actions phase (multi-repo Phase 5)
     auto indexLockFile = CheckForIndexLock();
     if (indexLockFile.has_value()) {
         wxString message = wxString::Format(
@@ -961,6 +1041,8 @@ void GitPlugin::OnCommitList(wxCommandEvent& e)
 void GitPlugin::OnShowDiffs(wxCommandEvent& e)
 {
     wxUnusedVar(e);
+    // Whole-repo diff dialog: binds to the primary repository until the whole-repo actions
+    // are routed to CurrentRepoRoot() (multi-repo Phase 5)
     GitDiffDlg dlg(EventNotifier::Get()->TopFrame(), m_repositoryDirectory, this);
     dlg.ShowModal();
 }
@@ -1046,6 +1128,8 @@ void GitPlugin::OnStartGitk(wxCommandEvent& e)
     wxUnusedVar(e);
     DirSaver ds;
 
+    // gitk opens the primary repository — routing whole-workspace actions to the current
+    // repository is part of multi-repo Phase 5
     ::wxSetWorkingDirectory(m_repositoryDirectory);
     ::wxExecute(m_pathGITKExecutable);
 }
@@ -1056,6 +1140,8 @@ void GitPlugin::OnListModified(wxCommandEvent& e)
     if (m_modifiedFiles.empty())
         return;
 
+    // m_modifiedFiles holds absolute paths of every repository's modified files, so opening
+    // the choice needs no repository resolution
     wxArrayString choices;
     choices.reserve(m_modifiedFiles.size());
     for (const auto& file : m_modifiedFiles) {
@@ -1076,28 +1162,39 @@ void GitPlugin::OnGitBlame(wxCommandEvent& e)
 
     wxString filepath = GetEditorRelativeFilepath();
     if (!filepath.empty()) {
-        DoGitBlame(filepath);
+        // blame the file inside its own repository
+        DoGitBlame(filepath, CurrentRepoRoot());
     }
 }
 
 wxString GitPlugin::GetEditorRelativeFilepath() const // Called by OnGitBlame or the git blame dialog
 {
     IEditor* current = m_mgr->GetActiveEditor();
-    if (!current || m_repositoryDirectory.empty()) {
+    if (!current) {
         return "";
     }
 
-    // We need to be symlink-aware here on Linux, so use FileUtils::RealPath
+    // We need to be symlink-aware here on Linux, so use FileUtils::RealPath — RepoRootForFile()
+    // applies the same normalization when matching against the repositories
     wxString realfilepath = FileUtils::RealPath(current->GetFileName().GetFullPath());
+    const wxString repo = RepoRootForFile(realfilepath);
+    if (repo.empty()) {
+        // the file belongs to no known repository: the callers disable the action
+        return "";
+    }
+
     wxFileName fn(realfilepath);
-    fn.MakeRelativeTo(FileUtils::RealPath(m_repositoryDirectory));
+    fn.MakeRelativeTo(repo);
 
     return fn.GetFullPath();
 }
 
-void GitPlugin::DoGitBlame(const wxString& args) // Called by OnGitBlame or the git blame dialog
+void GitPlugin::DoGitBlame(const wxString& args,
+                           const wxString& repoRoot) // Called by OnGitBlame or the git blame dialog
 {
     gitAction ga(gitBlame, args);
+    // args are relative to repoRoot; an empty repoRoot keeps the old primary-repository default
+    ga.workingDirectory = repoRoot;
     m_gitActionQueue.push_back(ga);
     ProcessGitActionQueue();
 }
@@ -1158,10 +1255,14 @@ void GitPlugin::DoAnyFileModified()
 void GitPlugin::DoRefreshModifiedFiles()
 {
     DoLoadBlameInfo(true);
-    gitAction ga(gitListModified, wxT(""));
-    m_gitActionQueue.push_back(ga);
+    // ls-files -m (which feeds m_modifiedFiles) and status (which feeds the view) refresh
+    // together inside the same per-repository batch, so the two can never disagree
+    RequestReposRefresh(/*includeListAll=*/false);
     ProcessGitActionQueue();
-    RefreshFileListView();
+
+    if (m_changesProvider) {
+        m_changesProvider->OnGitStateChanged();
+    }
 }
 
 void GitPlugin::OnFileSaved(clCommandEvent& e)
@@ -1181,6 +1282,7 @@ void GitPlugin::OnFilesAddedToProject(clCommandEvent& e)
     const wxArrayString& files = e.GetStrings();
     if (!files.IsEmpty() && !m_repositoryDirectory.IsEmpty()) {
         GIT_MESSAGE(wxT("Files added to project, updating file list"));
+        // DoAddFiles() groups the files by the repository that owns each of them
         DoAddFiles(files);
         RefreshFileListView();
     }
@@ -1257,7 +1359,29 @@ void GitPlugin::ProcessGitActionQueue()
         return;
     }
 
+    // Defensive de-duplication of the plain refresh actions: the refresh callers queue the
+    // composite gitRefreshBatch entry since the multi-repo support (RequestReposRefresh()
+    // keeps a single one). If a bare gitStatus / gitListModified / gitListAll entry ever
+    // waits in the queue twice, keep only the younger copy — the queue is a std::list, so
+    // scanning it is trivial
+    if (ga.action == gitStatus || ga.action == gitListModified || ga.action == gitListAll) {
+        for (auto it = std::next(m_gitActionQueue.begin()); it != m_gitActionQueue.end(); ++it) {
+            if (it->action == ga.action && it->workingDirectory == ga.workingDirectory) {
+                m_gitActionQueue.pop_front();
+                return;
+            }
+        }
+    }
+
     if (m_process) {
+        return;
+    }
+
+    // A refresh batch without repositories was never started (it is popped by
+    // OnProcessTerminated() after its last command). Queued while a git process was running,
+    // it must keep waiting — it must not fall through to the switch below
+    if (ga.action == gitRefreshBatch && (!ga.batch || ga.batch->repos.empty())) {
+        m_gitActionQueue.pop_front();
         return;
     }
 
@@ -1300,6 +1424,23 @@ void GitPlugin::ProcessGitActionQueue()
         command_args << wxT("--no-pager clone ") << ga.arguments;
         log_message = true;
         break;
+
+    case gitRefreshBatch: {
+        // The composite multi-repo refresh: run the current step of the batch — one of
+        // `ls-files`, `ls-files -m`, `status -s` — inside the batch's current repository
+        // (see the working-directory selection below)
+        switch (BatchStepCommand(*ga.batch)) {
+        case gitListAll:
+            command_args << wxT("--no-pager ls-files");
+            break;
+        case gitListModified:
+            command_args << wxT("--no-pager ls-files -m");
+            break;
+        default:
+            command_args << wxT("--no-pager status -s");
+            break;
+        }
+    } break;
 
     case gitStatus:
         command_args << "--no-pager status -s";
@@ -1486,7 +1627,13 @@ void GitPlugin::ProcessGitActionQueue()
     }
 #endif
     EnvSetter es(&om);
+    // Where to run the command: the per-action repository (file-scoped commands carry the
+    // repository that owns the file), the current repository of a running refresh batch, or
+    // the primary repository
     wxString workingDirectory = ga.workingDirectory.IsEmpty() ? m_repositoryDirectory : ga.workingDirectory;
+    if (ga.action == gitRefreshBatch && ga.batch->repoIdx < ga.batch->repos.size()) {
+        workingDirectory = ga.batch->repos[ga.batch->repoIdx].root;
+    }
     LOG_IF_TRACE { clTRACE() << "Running git command:" << command_args << endl; }
     if (open_with_terminal) {
         // we need a terminal for when using "vimdiff" tools
@@ -1500,18 +1647,242 @@ void GitPlugin::ProcessGitActionQueue()
         if (!m_process) {
             GIT_MESSAGE(wxT("Failed to execute git command!"));
             DoRecoverFromGitCommandError();
+        } else if (ga.action == gitRefreshBatch) {
+            // a restart request only makes sense once the batch actually runs (see
+            // RequestReposRefresh)
+            m_gitActionQueue.front().batch->started = true;
         }
     }
 }
 
+int GitPlugin::BatchStepCommand(const ReposRefreshBatch& batch)
+{
+    if (batch.includeListAll) {
+        switch (batch.step) {
+        case 0:
+            return gitListAll;
+        case 1:
+            return gitListModified;
+        default:
+            return gitStatus;
+        }
+    }
+    return batch.step == 0 ? gitListModified : gitStatus;
+}
+
+void GitPlugin::RequestReposRefresh(bool includeListAll)
+{
+    // Reuses the "invalidate stale refreshes" pattern of m_viewRefreshCount: the file-events
+    // debounce compares it around refreshes triggered by file changes
+    ++m_viewRefreshCount;
+
+    // Queue-side de-duplication: the refresh callers reach this from many places
+    // (AddDefaultActions(), RefreshFileListView(), DoRefreshView(), file events, ...). gitStatus
+    // alone was queued 2-3 times per workspace load before — with N repositories that would
+    // spawn a fresh wave of 2-3 git processes per repository per request. Instead, only ONE
+    // batch entry may wait in the queue: a not-yet-started batch just widens its scope, a
+    // running one restarts from scratch when its current git process ends
+    for (auto& entry : m_gitActionQueue) {
+        if (entry.action == gitRefreshBatch && entry.batch) {
+            if (entry.batch->started) {
+                entry.batch->restartRequested = true;
+            }
+            // a pending restart re-runs every step, so the union of both requests is the right
+            // scope for the restart
+            entry.batch->includeListAll = entry.batch->includeListAll || includeListAll;
+            return;
+        }
+    }
+
+    gitAction ga(gitRefreshBatch, wxEmptyString);
+    ga.batch = std::make_shared<ReposRefreshBatch>();
+    ga.batch->includeListAll = includeListAll;
+    for (const auto& repo : m_repos.GetRepos()) {
+        ga.batch->repos.push_back(ReposRefreshBatch::Repo{repo, wxEmptyString, wxEmptyString, false});
+    }
+    if (ga.batch->repos.empty() && !m_repositoryDirectory.empty()) {
+        // safety net: the primary repository alone — e.g. a remote workspace, which keeps the
+        // single-repo path and never fills m_repos
+        ga.batch->repos.push_back(ReposRefreshBatch::Repo{m_repositoryDirectory, wxEmptyString, wxEmptyString, false});
+    }
+    m_gitActionQueue.push_back(ga);
+}
+
+void GitPlugin::HandleReposBatchTerminated(std::list<gitAction>::iterator batchIt)
+{
+    auto& batch = *batchIt->batch;
+    wxString output = m_commandOutput;
+    m_commandOutput.Clear();
+
+    auto& repo = batch.repos[batch.repoIdx];
+    if (output.StartsWith(wxT("fatal")) || output.StartsWith(wxT("error"))) {
+        LOG_IF_TRACE { clDEBUG1() << "[git]" << output << clEndl; }
+        // One broken repository (corrupted, or deleted since the scan) must not clear the
+        // whole action queue and starve the healthy ones: skip this repository and continue
+        // with the next one. The generic fatal/error recovery in OnProcessTerminated() stays
+        // scoped to non-batch actions on purpose
+        GIT_MESSAGE("git refresh: command failed in %s, this repository is skipped", repo.root.c_str());
+        repo.failed = true;
+        ++batch.repoIdx;
+        batch.step = 0;
+        ContinueOrFinalizeReposBatch(batchIt);
+        return;
+    }
+
+    switch (BatchStepCommand(batch)) {
+    case gitListAll:
+        repo.listAllOutput = output;
+        break;
+    case gitListModified: {
+        // ls-files prints its paths relative to its working directory (= the repository root)
+        wxArrayString lines = wxStringTokenize(output, wxT("\n"), wxTOKEN_STRTOK);
+        for (const wxString& line : lines) {
+            wxFileName fname(line);
+            fname.MakeAbsolute(repo.root);
+            batch.modifiedFiles.insert(fname.GetFullPath());
+        }
+    } break;
+    case gitStatus:
+        repo.statusOutput = output;
+        break;
+    default:
+        break;
+    }
+
+    ++batch.step;
+    if (batch.step >= (batch.includeListAll ? 3 : 2)) {
+        ++batch.repoIdx;
+        batch.step = 0;
+    }
+    ContinueOrFinalizeReposBatch(batchIt);
+}
+
+void GitPlugin::ContinueOrFinalizeReposBatch(std::list<gitAction>::iterator batchIt)
+{
+    auto& batch = *batchIt->batch;
+    if (batch.repoIdx < batch.repos.size()) {
+        // next step / repository of the same queue entry
+        ProcessGitActionQueue();
+        return;
+    }
+
+    if (batch.restartRequested) {
+        // A newer refresh arrived while this batch ran: its cause may pre-date part of what
+        // was collected, so discard that and re-read every repository. Bounded to one extra
+        // pass — the restart clears the flag, and requests arriving during the restart set it
+        // again at most once more. includeListAll keeps the union of both requests
+        batch.restartRequested = false;
+        batch.repoIdx = 0;
+        batch.step = 0;
+        batch.modifiedFiles.clear();
+        for (auto& repo : batch.repos) {
+            repo.statusOutput.Clear();
+            repo.listAllOutput.Clear();
+            repo.failed = false;
+        }
+        ProcessGitActionQueue();
+        return;
+    }
+
+    FinalizeReposRefresh(batchIt);
+}
+
+void GitPlugin::FinalizeReposRefresh(std::list<gitAction>::iterator batchIt)
+{
+    const gitAction batchAction = *batchIt; // keeps the shared batch state alive across the erase
+    m_gitActionQueue.erase(batchIt);        // the batch entry sat at the queue front
+    auto& batch = *batchAction.batch;
+
+    // The modified-files cache is cleared + filled once for the whole accumulated batch (not
+    // per action), so deleted files cannot linger from the previous refresh
+    m_modifiedFiles = batch.modifiedFiles;
+
+    bool treeUpdateRequested = false;
+    if (m_bActionRequiresTreUpdate) {
+        m_bActionRequiresTreUpdate = false;
+        treeUpdateRequested = true;
+        for (const auto& repo : batch.repos) {
+            if (repo.listAllOutput.Lower().Contains(_("created"))) {
+                UpdateFileTree(repo.root, repo.listAllOutput);
+            }
+        }
+    }
+
+    // Refresh the view once for the whole batch: mixing rows of all repositories is safe
+    // because each row carries its owning repository + an absolute path (GitClientData)
+    bool firstRepo = true;
+    for (const auto& repo : batch.repos) {
+        m_console->UpdateTreeView(repo.root, repo.statusOutput, firstRepo);
+        firstRepo = false;
+    }
+
+    size_t failedCount = std::count_if(
+        batch.repos.begin(), batch.repos.end(), [](const ReposRefreshBatch::Repo& r) { return r.failed; });
+    if (failedCount > 0) {
+        GIT_MESSAGE("git refresh batch: %d of %d repositories failed", (int)failedCount, (int)batch.repos.size());
+    }
+
+    if (treeUpdateRequested && IsGitEnabled() && IsPaneShown()) {
+        // Keep the old behavior of refreshing after a pull that changed the file tree. The
+        // tree-update flag was consumed just above, so this follow-up pass cannot loop
+        CallAfter(&GitPlugin::DoRefreshView, false);
+    }
+}
+
+wxString GitPlugin::RepoRootForFile(const wxString& absFilePath) const
+{
+    if (absFilePath.empty()) {
+        return wxEmptyString;
+    }
+    // A plain single-repo workspace — and a remote workspace, which never scans — keeps the
+    // old behavior: everything belongs to the one repository
+    if (m_repos.IsEmpty()) {
+        return m_repositoryDirectory;
+    }
+    // GitReposList::RepoFor() normalizes the query (FileUtils::RealPath, forward slashes)
+    // itself, so symlinked editor paths match the scan results
+    return m_repos.RepoFor(absFilePath);
+}
+
+wxString GitPlugin::CurrentRepoRoot() const
+{
+    IEditor* editor = clGetManager()->GetActiveEditor();
+    if (!editor) {
+        return wxEmptyString;
+    }
+    return RepoRootForFile(editor->GetFileName().GetFullPath());
+}
+
+std::vector<std::pair<wxString, wxArrayString>> GitPlugin::GroupFilesByRepo(const wxArrayString& absPaths) const
+{
+    // Files that no repository owns are dropped (see the fallback rule in the multi-repo plan:
+    // a command run in the wrong repository looks like it worked and did nothing)
+    return GroupPathsByOwner(absPaths, [this](const wxString& path) { return RepoRootForFile(path); }, false);
+}
+
+std::vector<std::pair<wxString, wxArrayString>> GitPlugin::GroupFilesByRepoOrFolder(const wxArrayString& absPaths) const
+{
+    // For the synchronous file context-menu commands: while the plugin has no registered
+    // repository at all, files are grouped under their own folder and git locates the
+    // repository itself — the fallback these handlers used before the multi-repo routing
+    return GroupPathsByOwner(absPaths, [this](const wxString& path) { return RepoRootForFile(path); }, true);
+}
+
 void GitPlugin::FinishGitListAction(const gitAction& ga)
 {
+    // The periodic list refresh runs per repository inside the composite batch
+    // (gitRefreshBatch) since the multi-repo support; this helper only serves plain
+    // gitListAll / gitListModified / gitResetRepo queue entries
     wxArrayString tmpArray = wxStringTokenize(m_commandOutput, wxT("\n"), wxTOKEN_STRTOK);
 
-    // Convert path to absolute
+    // Convert path to absolute — relative to the working directory the command ran in
+    // (= the repository it was routed to), not to the primary repository. Do not reuse this
+    // parsing for folder-menu commands (DoExecuteCommands()), which run with a sub-folder as
+    // cwd and print paths relative to that folder
+    const wxString repo = ga.workingDirectory.IsEmpty() ? m_repositoryDirectory : ga.workingDirectory;
     for (unsigned i = 0; i < tmpArray.GetCount(); ++i) {
         wxFileName fname(tmpArray[i]);
-        fname.MakeAbsolute(m_repositoryDirectory);
+        fname.MakeAbsolute(repo);
         tmpArray[i] = fname.GetFullPath();
     }
 
@@ -1520,7 +1891,10 @@ void GitPlugin::FinishGitListAction(const gitAction& ga)
     gitFileSet.insert(tmpArray.begin(), tmpArray.end());
 
     if (ga.action == gitListModified) {
-        // Cache the modified-files list: it's used in other functions
+        // Cache the modified-files list: it's used in other functions. The multi-repo
+        // accumulation happens in ReposRefreshBatch::modifiedFiles instead — prefer
+        // RequestReposRefresh() over queuing a plain gitListModified, or this swap will
+        // replace the accumulated set of all repositories with one repository's files
         m_modifiedFiles.swap(gitFileSet);
     }
 }
@@ -1570,7 +1944,7 @@ void GitPlugin::GetCurrentBranchAction(const gitAction& ga)
         bmp, m_currentBranch, "Git", _("Using git\nClick to open the git view"));
 }
 
-void GitPlugin::UpdateFileTree()
+void GitPlugin::UpdateFileTree(const wxString& repoRoot, const wxString& listAllOutput)
 {
     if (!m_mgr->GetWorkspace()->IsOpen()) {
         return;
@@ -1588,13 +1962,15 @@ void GitPlugin::UpdateFileTree()
     ProjectPtr proj = m_mgr->GetWorkspace()->FindProjectByName(projectName, error);
 
     proj->BeginTransaction();
-    wxString path = m_repositoryDirectory;
+    // The files of **this** repository are imported, resolved against its own root — not
+    // always the primary one
+    wxString path = repoRoot;
     if (path.EndsWith(wxT("/")) || path.EndsWith(wxT("\\"))) {
         path.RemoveLast();
     }
     wxFileName rootPath(path);
 
-    wxArrayString gitfiles = wxStringTokenize(m_commandOutput, wxT("\n"));
+    wxArrayString gitfiles = wxStringTokenize(listAllOutput, wxT("\n"));
     wxArrayString files;
 
     // clProgressDlg *prgDlg = new clProgressDlg (EventNotifier::Get()->TopFrame(), _("Importing files ..."), wxT(""),
@@ -1615,7 +1991,7 @@ void GitPlugin::UpdateFileTree()
     for (size_t i = 0; i < gitfiles.GetCount(); i++) {
 
         prgDlg->Update((int)i, _("Checking file ") + gitfiles.Item(i));
-        wxFileName fn(m_repositoryDirectory + wxT("/") + gitfiles.Item(i));
+        wxFileName fn(repoRoot + wxT("/") + gitfiles.Item(i));
 
         /* always excluded by default */
         wxString filepath = fn.GetPath();
@@ -1642,7 +2018,7 @@ void GitPlugin::UpdateFileTree()
 
     prgDlg->Update(gitfiles.GetCount() + 1, _("Adding files..."));
     for (size_t i = 0; i < files.GetCount(); i++) {
-        wxFileName fn(m_repositoryDirectory + wxT("/") + files.Item(i));
+        wxFileName fn(repoRoot + wxT("/") + files.Item(i));
 
         // if the file already exist, skip it
         if (proj->IsFileExist(fn.GetFullPath())) {
@@ -1700,9 +2076,21 @@ void GitPlugin::OnProcessTerminated(clProcessEvent& event)
         m_commandOutput.Replace(wxT("\r"), wxT(""));
     }
 
+    if (ga.action == gitRefreshBatch) {
+        // The composite refresh batch collects its output per repository; the generic
+        // fatal/error recovery below would empty the whole queue and starve the healthy
+        // repositories, so it must not run for batch entries
+        HandleReposBatchTerminated(m_gitActionQueue.begin());
+        return;
+    }
+
     if (ga.action == gitDiffRepoCommit && m_commandOutput.StartsWith(wxT("fatal"))) {
         m_commandOutput.Clear();
-        DoExecuteCommandSync("diff --no-color --cached", &m_commandOutput);
+        // run the cached-diff fallback explicitly in the repository the commit targets — with
+        // an empty per-action directory in the primary one (until the commit routing of
+        // multi-repo Phase 5), instead of the IDE process' cwd as before
+        const wxString commitRepo = ga.workingDirectory.IsEmpty() ? m_repositoryDirectory : ga.workingDirectory;
+        DoExecuteCommandSync("diff --no-color --cached", &m_commandOutput, commitRepo);
     }
 
     if ((ga.action == gitCommit) && m_commandOutput.StartsWith(wxT("fatal"))) {
@@ -1732,9 +2120,12 @@ void GitPlugin::OnProcessTerminated(clProcessEvent& event)
     case gitListAll:
     case gitListModified:
     case gitResetRepo: {
+        // The periodic gitListAll / gitListModified runs moved into the refresh batch —
+        // these two labels only stay for direct callers; gitResetRepo still lands here
         if (ga.action == gitListAll && m_bActionRequiresTreUpdate) {
             if (m_commandOutput.Lower().Contains(_("created"))) {
-                UpdateFileTree();
+                UpdateFileTree(
+                    ga.workingDirectory.IsEmpty() ? m_repositoryDirectory : ga.workingDirectory, m_commandOutput);
             }
         }
         m_bActionRequiresTreUpdate = false;
@@ -1748,18 +2139,15 @@ void GitPlugin::OnProcessTerminated(clProcessEvent& event)
             EventNotifier::Get()->QueueEvent(evt.Clone());
         }
     } break;
-    case gitStatus: {
-        m_console->UpdateTreeView(m_commandOutput);
-        FinishGitListAction(ga);
-    } break;
     case gitListRemotes: {
         wxArrayString gitList = wxStringTokenize(m_commandOutput, wxT("\n"));
         m_remotes = gitList;
     } break;
     case gitDiffFile: {
 
-        // Show the diff in the diff-viewer
-        DoShowDiffViewer(m_commandOutput, ga.arguments);
+        // Show the diff in the diff-viewer — inside the repository that owns the file
+        // (file-scoped routing sets ga.workingDirectory)
+        DoShowDiffViewer(m_commandOutput, ga.arguments, ga.workingDirectory);
     } break;
     case gitDiffRepoCommit: {
         wxString commitArgs;
@@ -1786,9 +2174,8 @@ void GitPlugin::OnProcessTerminated(clProcessEvent& event)
         clFileSystemEvent event_modified{wxEVT_FILE_MODIFIED_EXTERNALLY};
         EventNotifier::Get()->AddPendingEvent(event_modified);
 
-        gitAction newAction;
-        newAction.action = gitListModified;
-        m_gitActionQueue.push_back(newAction);
+        // Refresh the modified files + the view — per repository, through the batch
+        RequestReposRefresh(/*includeListAll=*/false);
 
         if (ga.action == gitResetFile) {
             // We also want to post reset event here
@@ -1845,16 +2232,18 @@ void GitPlugin::OnProcessTerminated(clProcessEvent& event)
                     m_bActionRequiresTreUpdate = true;
 
                 if (m_bActionRequiresTreUpdate) {
-                    // Post event about file system updated
+                    // Post event about file system updated. The pull runs in the primary
+                    // repository until the whole-repo actions are routed (multi-repo Phase 5)
                     clFileSystemEvent fsEvent(wxEVT_FILE_SYSTEM_UPDATED);
                     fsEvent.SetPath(m_repositoryDirectory);
                     EventNotifier::Get()->AddPendingEvent(fsEvent);
                 }
             }
         } else if (ga.action == gitBranchSwitch || ga.action == gitBranchSwitchRemote) {
-            // update the tree
-            m_gitActionQueue.emplace_back(gitListAll, wxT(""));
-            m_gitActionQueue.emplace_back(gitListModified, wxT(""));
+            // update the tree — ls-files / ls-files -m / status, once per repository, through
+            // the composite batch (the branch switch handlers already queued one via
+            // AddDefaultActions(); this only widens its scope to include ls-files)
+            RequestReposRefresh(/*includeListAll=*/true);
         }
 
         clSourceControlEvent evt(wxEVT_SOURCE_CONTROL_PULLED);
@@ -1865,6 +2254,9 @@ void GitPlugin::OnProcessTerminated(clProcessEvent& event)
         EventNotifier::Get()->PostReloadExternallyModifiedEvent(true);
     } break;
     case gitCommitList: {
+        // m_commitListDlg is a cached singleton bound to one working directory. It binds to
+        // the repository at its creation; destroying / recreating it when the target repo
+        // changes is part of the whole-repo actions phase (multi-repo Phase 5)
         if (!m_commitListDlg) {
             m_commitListDlg = new GitCommitListDlg(EventNotifier::Get()->TopFrame(), m_repositoryDirectory, this);
         }
@@ -2078,10 +2470,10 @@ void GitPlugin::InitDefaults()
 
     CHECK_ENABLED_RETURN();
     m_console->AddLine("Initializing git...");
-    gitAction ga(gitListAll, wxT(""));
-    m_gitActionQueue.push_back(ga);
-    // No AddDefaultActions() here: it is queued once by DoSetRepoPath(). ProcessGitActionQueue()
-    // is a no-op while a process is running, and restarts the queue if it has drained
+    // One refresh batch covers every repository (git ls-files + ls-files -m + status) and
+    // replaces the old single-repo gitListAll push. ProcessGitActionQueue() is a no-op while
+    // a process is running, and restarts the queue if it has drained
+    RequestReposRefresh(/*includeListAll=*/true);
     ProcessGitActionQueue();
 }
 
@@ -2090,15 +2482,8 @@ void GitPlugin::AddDefaultActions()
     gitAction ga(gitBranchCurrent, wxT(""));
     m_gitActionQueue.push_back(ga);
 
-    //    ga.action = gitListAll;
-    //    m_gitActionQueue.push_back(ga);
-
-    ga.action = gitListModified;
-    m_gitActionQueue.push_back(ga);
-
-    // ga.action = gitUpdateRemotes;
-    // m_gitActionQueue.push_back(ga);
-
+    // The branch and remote actions still run in the primary repository only — the
+    // branch-per-repository work is a later phase of the multi-repo plan
     ga.action = gitBranchList;
     m_gitActionQueue.push_back(ga);
 
@@ -2108,8 +2493,9 @@ void GitPlugin::AddDefaultActions()
     ga.action = gitListRemotes;
     m_gitActionQueue.push_back(ga);
 
-    ga.action = gitStatus;
-    m_gitActionQueue.push_back(ga);
+    // gitListModified + gitStatus used to be queued here as single-repo entries; they are the
+    // per-repository refresh batch (git ls-files -m + git status -s) now
+    RequestReposRefresh(/*includeListAll=*/false);
 
     // The git state is about to change (status re-queued): the change markers may change too
     if (m_changesProvider) {
@@ -2131,6 +2517,10 @@ void GitPlugin::HideProgress()
     m_progressTimer.Stop();
 }
 
+// The menu entries that still run whole-repo commands stay enabled while the **primary**
+// repository exists — they move to CurrentRepoRoot() in the whole-repo actions phase
+// (multi-repo Phase 5). A workspace that was only auto-enabled by the sub-repo scan has a
+// primary repository too (the shallowest one), so the Git tab keeps working from Phase 1 on
 void GitPlugin::OnEnableGitRepoExists(wxUpdateUIEvent& e) { e.Enable(m_repositoryDirectory.IsEmpty() == false); }
 
 void GitPlugin::OnWorkspaceClosed(clWorkspaceEvent& e)
@@ -2200,14 +2590,17 @@ void GitPlugin::DoAddFiles(const wxArrayString& files)
     }
     m_addedFiles = true;
 
-    wxString filesToAdd;
-    for (wxString file : files) {
-        StringUtils::WrapWithQuotes(file);
-        filesToAdd << file << " ";
+    // git add cannot cross repository boundaries: run one action per repository that owns at
+    // least one of the (@b absolute) files, with paths relative to that repository
+    for (const auto& group : GroupFilesByRepo(files)) {
+        wxString filesToAdd;
+        for (const wxString& file : group.second) {
+            filesToAdd << MakeQuotedRelative(file, group.first) << " ";
+        }
+        gitAction ga(gitAddFile, filesToAdd);
+        ga.workingDirectory = group.first;
+        m_gitActionQueue.push_back(ga);
     }
-
-    gitAction ga(gitAddFile, filesToAdd);
-    m_gitActionQueue.push_back(ga);
 
     AddDefaultActions();
     ProcessGitActionQueue();
@@ -2215,14 +2608,17 @@ void GitPlugin::DoAddFiles(const wxArrayString& files)
 
 void GitPlugin::DoResetFiles(const wxArrayString& files)
 {
-    wxString filesToDelete;
-    for (wxString file : files) {
-        StringUtils::WrapWithQuotes(file);
-        filesToDelete << file << " ";
+    // one git checkout per repository that owns at least one of the (@b absolute) files
+    for (const auto& group : GroupFilesByRepo(files)) {
+        wxString filesToDelete;
+        for (const wxString& file : group.second) {
+            filesToDelete << MakeQuotedRelative(file, group.first) << " ";
+        }
+        gitAction ga(gitResetFile, filesToDelete);
+        ga.workingDirectory = group.first;
+        m_gitActionQueue.push_back(ga);
     }
 
-    gitAction ga(gitResetFile, filesToDelete);
-    m_gitActionQueue.push_back(ga);
     ProcessGitActionQueue();
     AddDefaultActions();
     RefreshFileListView();
@@ -2230,14 +2626,17 @@ void GitPlugin::DoResetFiles(const wxArrayString& files)
 
 void GitPlugin::UndoAddFiles(const wxArrayString& files)
 {
-    wxString filesToDelete;
-    for (wxString file : files) {
-        StringUtils::WrapWithQuotes(file);
-        filesToDelete << file << " ";
+    // one git reset per repository that owns at least one of the (@b absolute) files
+    for (const auto& group : GroupFilesByRepo(files)) {
+        wxString filesToDelete;
+        for (const wxString& file : group.second) {
+            filesToDelete << MakeQuotedRelative(file, group.first) << " ";
+        }
+        gitAction ga(gitUndoAdd, filesToDelete);
+        ga.workingDirectory = group.first;
+        m_gitActionQueue.push_back(ga);
     }
 
-    gitAction ga(gitUndoAdd, filesToDelete);
-    m_gitActionQueue.push_back(ga);
     ProcessGitActionQueue();
 
     RefreshFileListView();
@@ -2245,10 +2644,10 @@ void GitPlugin::UndoAddFiles(const wxArrayString& files)
 
 void GitPlugin::RefreshFileListView()
 {
-    ++m_viewRefreshCount;
-    gitAction ga;
-    ga.action = gitStatus;
-    m_gitActionQueue.push_back(ga);
+    // Refresh status + modified files for every repository, as one composite batch entry —
+    // RequestReposRefresh() keeps a single one waiting so bursts of refreshes cannot stack up
+    // waves of 2 git processes per repository
+    RequestReposRefresh(/*includeListAll=*/false);
     ProcessGitActionQueue();
 
     if (m_changesProvider) {
@@ -2259,22 +2658,32 @@ void GitPlugin::RefreshFileListView()
 void GitPlugin::DoShowDiffsForFiles(const wxArrayString& files, bool useFileAsBase)
 {
     for (const wxString& file : files) {
+        const wxString repo = RepoRootForFile(file);
+        if (repo.empty()) {
+            // the file belongs to no known repository: show nothing rather than an empty diff
+            // against the wrong repository
+            continue;
+        }
 
         // and finally, perform the action
-        // File name should be relative to the repo
-        gitAction ga(gitDiffFile, file);
+        // File name is relative to the repository that owns the file, and the command runs
+        // inside that repository
+        gitAction ga(gitDiffFile, MakeQuotedRelative(file, repo));
+        ga.workingDirectory = repo;
         m_gitActionQueue.push_back(ga);
     }
 
     ProcessGitActionQueue();
 }
 
-void GitPlugin::ShowExternalDiff(const wxString& file, const wxString& tool)
+void GitPlugin::ShowExternalDiff(const wxString& file, const wxString& tool, const wxString& repo)
 {
     // and finally, perform the action
-    // File name should be relative to the repo
+    // The command runs inside the repository that owns the (@b absolute) file — git resolves
+    // an absolute path against the repository it was run from
     gitAction ga(gitDiffFileExternal,
                  wxString() << "difftool -y --tool=" << tool << " " << StringUtils::WrapWithDoubleQuotes(file));
+    ga.workingDirectory = repo.IsEmpty() ? m_repositoryDirectory : repo;
     m_gitActionQueue.push_back(ga);
     ProcessGitActionQueue();
 }
@@ -2289,9 +2698,9 @@ void GitPlugin::ApplyPatch(const wxString& filename, const wxString& extraFlags)
     gitAction ga(gitApplyPatch, wxString() << extraFlags << " \"" << filename << "\" ");
     m_gitActionQueue.push_back(ga);
 
-    // Trigger a refresh
-    gitAction gaStatus(gitStatus, "");
-    m_gitActionQueue.push_back(gaStatus);
+    // Trigger a refresh of every repository (the patch itself runs in the primary repository
+    // until the whole-repo actions are routed — multi-repo Phase 5)
+    RequestReposRefresh(/*includeListAll=*/false);
 
     ProcessGitActionQueue();
 
@@ -2304,9 +2713,8 @@ void GitPlugin::OnWorkspaceConfigurationChanged(wxCommandEvent& e)
 {
     e.Skip();
 
-    // Trigger a refresh
-    gitAction gaStatus(gitStatus, "");
-    m_gitActionQueue.push_back(gaStatus);
+    // Trigger a refresh of every repository
+    RequestReposRefresh(/*includeListAll=*/false);
     ProcessGitActionQueue();
 
     if (m_changesProvider) {
@@ -2362,11 +2770,15 @@ void GitPlugin::LoadDefaultGitCommands(GitEntry& data, bool overwrite /*= false*
     }
 }
 
-void GitPlugin::DoShowDiffViewer(const wxString& headFile, const wxString& fileName)
+void GitPlugin::DoShowDiffViewer(const wxString& headFile, const wxString& fileName, const wxString& repoRoot)
 {
+    // @p fileName may arrive quoted (it doubles as the argument of `git show HEAD:`) — the
+    // path below must be the plain one
+    const wxString cleanFileName = StringUtils::StripDoubleQuotes(fileName);
+
     // Write the content of the head file to a temporary file
     wxFileName tmpFile(wxFileName::CreateTempFileName("gittmp"));
-    tmpFile.SetExt(wxFileName(fileName).GetExt());
+    tmpFile.SetExt(wxFileName(cleanFileName).GetExt());
     wxString tmpFilePath = tmpFile.GetFullPath();
     wxFFile fp(tmpFilePath, "w+b");
     if (fp.IsOpened()) {
@@ -2378,20 +2790,24 @@ void GitPlugin::DoShowDiffViewer(const wxString& headFile, const wxString& fileN
     DiffSideBySidePanel::FileInfo l(tmpFilePath, _("HEAD version"), true);
     l.deleteOnExit = true;
 
+    // The repository the HEAD content came from — the file is resolved against it, not
+    // against the primary one (an already absolute @p fileName is kept as-is)
+    const wxString repo = repoRoot.IsEmpty() ? m_repositoryDirectory : repoRoot;
+
     wxString right_file;
     wxString remote_path;
     if (IsRemoteWorkspace()) {
 #if USE_SFTP
         // download the file and store it locally
-        wxFileName remote_file(GetRepositoryPath() + "/" + fileName);
+        wxFileName remote_file(repo + "/" + cleanFileName);
         remote_path = remote_file.GetFullPath(wxPATH_UNIX);
         right_file = clSFTPManager::Get().Download(remote_path, m_remoteWorkspaceAccount).GetFullPath();
 #else
         return;
 #endif
     } else {
-        wxFileName fnWorkingCopy(fileName);
-        fnWorkingCopy.MakeAbsolute(m_repositoryDirectory);
+        wxFileName fnWorkingCopy(cleanFileName);
+        fnWorkingCopy.MakeAbsolute(repo);
         right_file = fnWorkingCopy.GetFullPath();
     }
 
@@ -2628,6 +3044,9 @@ void GitPlugin::DoExecuteCommands(const GitCmd::Vec_t& commands, const wxString&
 
 void GitPlugin::DoShowCommitDialog(const wxString& diff, wxString& commitArgs)
 {
+    // The log commands and the commit dialog below run in the default (primary) repository.
+    // The commit entry points move to CurrentRepoRoot() — and these sync commands to the
+    // target repo — in the whole-repo actions phase (multi-repo Phase 5)
     wxString lastCommitString, commitHistory;
     // Find the title/body message of the previous commit, in case the user wants to amend it
     DoExecuteCommandSync("log -1 --pretty=format:\"%B\"", &lastCommitString);
@@ -2703,7 +3122,9 @@ void GitPlugin::DoShowCommitDialog(const wxString& diff, wxString& commitArgs)
 
 void GitPlugin::OnFolderCommit(wxCommandEvent& event)
 {
-    // 1. Get diff output
+    // 1. Get diff output. The folder context menu works per folder already (git walks up to
+    // the repository that owns the selected folder) — only the cached-diff fallback below
+    // runs without an explicit directory, which the commit dialog phase will tighten (Phase 5)
     wxString diff;
     bool res = DoExecuteCommandSync("diff --no-color HEAD", &diff, m_selectedFolder);
     if (diff.empty()) {
@@ -2823,7 +3244,7 @@ void GitPlugin::OnActiveProjectChanged(clProjectSettingsEvent& event)
     // Clear any stale repo data, otherwise it looks as if there's a valid git
     // repo when it actually belongs to a different project
     DoCleanup();
-    m_console->UpdateTreeView("");
+    m_console->UpdateTreeView(wxEmptyString, wxEmptyString);
 
     // Load any unusual git-repo path
     wxString projectNameHash;
@@ -2855,6 +3276,9 @@ void GitPlugin::FetchNextCommits(int skip, const wxString& args)
     wxString skipCommits;
     skipCommits << " --skip=" << skip;
     gitAction ga(gitCommitList, args + skipCommits);
+    // FetchNextCommits() continues the history of the commit-list dialog, which is bound to
+    // its own working directory — no per-file routing here (the dialog binds to the current
+    // repository in the whole-repo actions phase, multi-repo Phase 5)
     m_gitActionQueue.push_back(ga);
     ProcessGitActionQueue();
 }
@@ -2862,34 +3286,48 @@ void GitPlugin::FetchNextCommits(int skip, const wxString& args)
 void GitPlugin::OnFileGitBlame(wxCommandEvent& event)
 {
     // Sanity
-    if (m_filesSelected.IsEmpty() || m_repositoryDirectory.empty())
+    if (m_filesSelected.IsEmpty())
         return;
 
-    // We need to be symlink-aware here on Linux, so use FileUtils::RealPath
-    wxString realfilepath = FileUtils::RealPath(m_filesSelected.Item(0));
-    wxFileName fn(realfilepath);
-    fn.MakeRelativeTo(FileUtils::RealPath(m_repositoryDirectory));
+    // We need to be symlink-aware here on Linux, so use FileUtils::RealPath — RepoRootForFile()
+    // applies the same normalization when matching, and the blame runs inside the repository
+    // that owns the file
+    const wxString realfilepath = FileUtils::RealPath(m_filesSelected.Item(0));
+    const wxString repo = RepoRootForFile(realfilepath);
+    if (repo.empty())
+        return;
 
-    DoGitBlame(fn.GetFullPath());
+    wxFileName fn(realfilepath);
+    fn.MakeRelativeTo(repo);
+
+    DoGitBlame(fn.GetFullPath(), repo);
 }
 
 void GitPlugin::OnFileCommitListSelected(wxCommandEvent& e)
 {
     // Sanity
-    if (m_filesSelected.IsEmpty() || m_repositoryDirectory.empty())
+    if (m_filesSelected.IsEmpty())
         return;
 
-    // We need to be symlink-aware here on Linux, so use FileUtils::RealPath
-    wxString realfilepath = FileUtils::RealPath(m_filesSelected.Item(0));
+    // We need to be symlink-aware here on Linux, so use FileUtils::RealPath — the log runs
+    // inside the repository that owns the file
+    const wxString realfilepath = FileUtils::RealPath(m_filesSelected.Item(0));
+    const wxString repo = RepoRootForFile(realfilepath);
+    if (repo.empty())
+        return;
+
     wxFileName fn(realfilepath);
-    fn.MakeRelativeTo(FileUtils::RealPath(m_repositoryDirectory));
+    fn.MakeRelativeTo(repo);
 
     if (!m_commitListDlg) {
-        m_commitListDlg = new GitCommitListDlg(EventNotifier::Get()->TopFrame(), m_repositoryDirectory, this);
+        // The cached dialog binds to this file's repository — recreating it when the target
+        // repo changes is part of the whole-repo actions phase (multi-repo Phase 5)
+        m_commitListDlg = new GitCommitListDlg(EventNotifier::Get()->TopFrame(), repo, this);
     }
     m_commitListDlg->GetComboExtraArgs()->SetValue(wxT(" -- ") + fn.GetFullPath());
 
     gitAction ga(gitCommitList, wxT(" -- ") + fn.GetFullPath());
+    ga.workingDirectory = repo;
     m_gitActionQueue.push_back(ga);
     ProcessGitActionQueue();
 }
@@ -2906,9 +3344,12 @@ void GitPlugin::DoRefreshView(bool ensureVisible)
     wxUnusedVar(ensureVisible);
     CHECK_ENABLED_RETURN();
 
-    gitAction ga(gitListAll, wxT(""));
-    m_gitActionQueue.push_back(ga);
-    AddDefaultActions();
+    // The whole refresh (git ls-files + ls-files -m + status, once per repository) is a
+    // single composite batch entry now. RequestReposRefresh() keeps exactly one batch waiting,
+    // which is what stops the sidebar-page-change / app-activated triggers from turning into
+    // endless waves of per-repo git processes. Do not chain another refresh onto the batch's
+    // finalization — that would loop
+    RequestReposRefresh(/*includeListAll=*/true);
     ProcessGitActionQueue();
 }
 
@@ -2982,6 +3423,9 @@ void GitPlugin::DoLoadBlameInfo(bool clearCache)
 
     m_blameMap.erase(fullpath);
     gitAction ga(gitBlameSummary, fullpath);
+    // blame the file inside its own repository (an absolute path is passed, so running the
+    // command in any other repository would print a fatal "no such path")
+    ga.workingDirectory = RepoRootForFile(fullpath);
     m_gitActionQueue.push_back(ga);
     ProcessGitActionQueue();
 }
@@ -3185,17 +3629,19 @@ void GitPlugin::AsyncRunGitWithCallback(const wxString& command_args,
     }
 }
 
-IEditor* GitPlugin::OpenFile(const wxString& relativePathFile)
+IEditor* GitPlugin::OpenFile(const wxString& fullPathFile)
 {
-    wxFileName fn(GetRepositoryPath() + "/" + relativePathFile);
+    // The rows of the Git view carry absolute paths together with their repository since the
+    // multi-repo support, so there is nothing to join with GetRepositoryPath() here anymore
     if (IsRemoteWorkspace()) {
 #if USE_SFTP
-        return clSFTPManager::Get().OpenFile(fn.GetFullPath(wxPATH_UNIX), m_remoteWorkspaceAccount);
+        return clSFTPManager::Get().OpenFile(
+            wxFileName(fullPathFile).GetFullPath(wxPATH_UNIX), m_remoteWorkspaceAccount);
 #else
         return nullptr;
 #endif
     } else {
-        return clGetManager()->OpenFile(fn.GetFullPath());
+        return clGetManager()->OpenFile(fullPathFile);
     }
 }
 
@@ -3260,18 +3706,22 @@ void GitPlugin::OnSideBarPageChanged(clCommandEvent& event)
     }
 }
 
-std::optional<wxString> GitPlugin::CheckForIndexLock() const
+std::optional<wxString> GitPlugin::CheckForIndexLock(const wxString& repoRoot) const
 {
+    // Check the repository the command targets (empty = the primary one). Whole-repo commands
+    // like Commit keep using the primary repository until the routing of multi-repo Phase 5
+    const wxString repo = repoRoot.IsEmpty() ? m_repositoryDirectory : repoRoot;
     if (IsRemoteWorkspace()) {
 #if USE_SFTP
-        wxString index_lock_file = m_repositoryDirectory + "/.git/index.lock";
+        wxString index_lock_file = repo + "/.git/index.lock";
         if (clSFTPManager::Get().IsFileExists(index_lock_file, m_remoteWorkspaceAccount)) {
             return index_lock_file;
         }
 #endif
     } else {
-        wxFileName index_lock_file{m_repositoryDirectory, "index.lock"};
-        index_lock_file.AppendDir(".git");
+        // .git is a folder for a regular repository and a "gitdir: <path>" **file** for a
+        // worktree / submodule — index.lock lives in the real git directory either way
+        wxFileName index_lock_file{ResolveGitDir(repo), "index.lock"};
         if (index_lock_file.FileExists()) {
             return index_lock_file.GetFullPath();
         }

@@ -45,6 +45,7 @@
 #include "plugin.h"
 #include "project.h" // wxStringSet_t
 
+#include <list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -64,12 +65,40 @@ class GitChangesProvider;
 
 #define GIT_TAB_NAME "Git"
 
+/**
+ * @brief State of the composite multi-repository refresh batch (action == gitRefreshBatch).
+ *
+ * One queue entry runs `git ls-files` (optionally), `git ls-files -m` and `git status -s`
+ * once **per discovered repository** (with the repository as working directory) and updates
+ * the modified-files cache and the Git view once, after the whole batch finished. The state
+ * is held by std::shared_ptr so that the copies GitPlugin takes of the queue entry while
+ * processing keep referring to the same state.
+ */
+struct ReposRefreshBatch {
+    struct Repo {
+        wxString root;          ///< the repository the steps run in
+        wxString statusOutput;  ///< collected output of `git status -s`
+        wxString listAllOutput; ///< collected output of `git ls-files` (includeListAll only)
+        bool failed = false;    ///< a step hit fatal/error output: the repo was skipped
+    };
+
+    std::vector<Repo> repos;       ///< the repositories of GitReposList, in list order
+    wxStringSet_t modifiedFiles;   ///< accumulated `git ls-files -m`, absolute paths
+    size_t repoIdx = 0;            ///< the repository the running step belongs to
+    int step = 0;                  ///< 0 = ls-files (only when includeListAll), 1 = ls-files -m, 2 = status
+    bool includeListAll = false;   ///< run `git ls-files` per repo too (InitDefaults / DoRefreshView)
+    bool started = false;          ///< the first step was launched (see the restart handling)
+    bool restartRequested = false; ///< a newer refresh arrived while running: re-read every repo
+};
+
 class gitAction
 {
 public:
     int action = 0;
     wxString arguments;
     wxString workingDirectory;
+    /// Set for action == GitPlugin::gitRefreshBatch only: the shared state of the batch
+    std::shared_ptr<ReposRefreshBatch> batch;
 
 public:
     gitAction() = default;
@@ -145,6 +174,9 @@ class GitPlugin : public IPlugin
         gitStash,
         gitStashPop,
         gitConfig,
+        /// Composite refresh: runs ls-files / ls-files -m / status -s once per repository
+        /// (see ReposRefreshBatch), instead of the plain single-repo list actions
+        gitRefreshBatch,
     };
 
     wxArrayString m_localBranchList;
@@ -211,7 +243,9 @@ class GitPlugin : public IPlugin
 private:
     void StartCodeLiteRemote();
     void ClearCodeLiteRemoteInfo();
-    void DoShowDiffViewer(const wxString& headFile, const wxString& fileName);
+    /// Shows HEAD-vs-working-copy diff of @p fileName. @p repoRoot is the repository that
+    /// owns the file (empty = the primary repository); @p fileName is resolved against it
+    void DoShowDiffViewer(const wxString& headFile, const wxString& fileName, const wxString& repoRoot);
     void DoExecuteCommands(const GitCmd::Vec_t& commands, const wxString& workingDir);
     bool
     DoExecuteCommandSync(const wxString& command, wxString* commandOutput, const wxString& workingDir = wxEmptyString);
@@ -223,6 +257,31 @@ private:
     void DoShowCommitDialog(const wxString& diff, wxString& commitArgs);
     void DoRefreshView(bool ensureVisible);
 
+    // ---- multi-repository support ----
+    /// Queues the composite per-repository refresh (gitRefreshBatch), or reuses the one that
+    /// is already waiting: at most a single refresh batch may sit in the queue, so a burst of
+    /// refresh requests does not spawn a fresh wave of git processes per repository
+    void RequestReposRefresh(bool includeListAll);
+    /// Collects the output of the finished step of the running refresh batch and advances it.
+    /// A fatal/error output only skips its repository — one broken repo must not starve the
+    /// healthy ones
+    void HandleReposBatchTerminated(std::list<gitAction>::iterator batchIt);
+    /// Starts the next step/repository of the batch, restarts it when a newer refresh arrived
+    /// mid-batch, or finalizes it when every repository was visited
+    void ContinueOrFinalizeReposBatch(std::list<gitAction>::iterator batchIt);
+    /// Applies the accumulated batch results: modified-files cache, file-tree update, view
+    void FinalizeReposRefresh(std::list<gitAction>::iterator batchIt);
+    /// The plain action id (gitListAll / gitListModified / gitStatus) of the batch's current step
+    static int BatchStepCommand(const ReposRefreshBatch& batch);
+    /// Groups @p absPaths by the repository that owns each path (files outside every known
+    /// repository are dropped). One git command per group, with the repo as working directory
+    std::vector<std::pair<wxString, wxArrayString>> GroupFilesByRepo(const wxArrayString& absPaths) const;
+    /// Like GroupFilesByRepo(), but files that no registered repository owns are grouped
+    /// under their own folder: the command runs there and git locates the repository itself
+    /// (the fallback the file context menu used before the multi-repo routing — used while the
+    /// plugin has no registered repository at all)
+    std::vector<std::pair<wxString, wxArrayString>> GroupFilesByRepoOrFolder(const wxArrayString& absPaths) const;
+
     /// Workspace management
     bool IsWorkspaceOpened() const;
     wxString GetCommitMessageFile() const;
@@ -230,7 +289,9 @@ private:
     void FinishGitListAction(const gitAction& ga);
     void ListBranchAction(const gitAction& ga);
     void GetCurrentBranchAction(const gitAction& ga);
-    void UpdateFileTree();
+    /// Imports new/changed files of one repository (the `git ls-files` output
+    /// @p listAllOutput of @p repoRoot) into the active project
+    void UpdateFileTree(const wxString& repoRoot, const wxString& listAllOutput);
 
     void ShowProgress(const wxString& message);
     void HideProgress();
@@ -335,7 +396,10 @@ private:
     void OnFindPath(clCommandEvent& event);
     void OpenURLInBrowser(const wxString& url);
 
-    std::optional<wxString> CheckForIndexLock() const;
+    /// Looks for a stale `index.lock` in the git directory of @p repoRoot (empty = the primary
+    /// repository). The git directory is resolved correctly for worktrees / submodules, where
+    /// .git is a "gitdir: <path>" file
+    std::optional<wxString> CheckForIndexLock(const wxString& repoRoot = wxEmptyString) const;
 
 public:
     GitPlugin(IManager* manager);
@@ -374,9 +438,11 @@ public:
     bool IsGitEnabled() const;
 
     /**
-     * @brief open a file. The path is relative to the workspace location
+     * @brief open a file given by its full (absolute) path. The rows of the Git view carry
+     * absolute paths together with the repository they belong to, so nothing is joined with
+     * the repository path here anymore
      */
-    IEditor* OpenFile(const wxString& relativePathFile);
+    IEditor* OpenFile(const wxString& fullPathFile);
 
     /**
      * @brief fetch the next 100 commits (skip 'skip' first commits)
@@ -391,10 +457,28 @@ public:
 
     IManager* GetManager() { return m_mgr; }
 
+    /**
+     * @brief The repository that owns @p absFilePath — longest-prefix match against the
+     * repositories known to the plugin (GitReposList). Returns an empty string when the path
+     * belongs to no repository: callers must then skip / disable the action instead of
+     * running it against the primary repository (which would show an empty diff or add
+     * nothing, silently doing the wrong thing)
+     */
+    wxString RepoRootForFile(const wxString& absFilePath) const;
+
+    /// The repository of the file in the active editor (empty when none / outside every repo)
+    wxString CurrentRepoRoot() const;
+
+    /// True when the workspace has more than one repository
+    bool IsMultiRepo() const { return m_repos.HasMultipleRepos(); }
+
     void ShowDiff(const wxArrayString& files) { DoShowDiffsForFiles(files); }
-    void ShowExternalDiff(const wxString& file, const wxString& tool);
+    /// @p file is @b absolute; @p repo is the repository it belongs to (empty = the primary
+    /// one) — the difftool command runs inside that repository
+    void ShowExternalDiff(const wxString& file, const wxString& tool, const wxString& repo = wxEmptyString);
 
     void ApplyPatch(const wxString& filename, const wxString& extraFlags);
+    /// Runs `git add` once per repository that owns at least one of the (@b absolute) @p files
     void AddFiles(const wxArrayString& files) { DoAddFiles(files); }
 
     void RevertCommit(const wxString& commitId);
@@ -411,7 +495,11 @@ public:
      */
     void DisplayMessage(const wxString& message) const;
 
-    void DoGitBlame(const wxString& args);      // Called by OnGitBlame or the git blame dialog
+    /// Runs git blame on @p args — a path relative to @p repoRoot, the repository that owns
+    /// the file (empty @p repoRoot = the primary repository, the old single-repo behavior)
+    void DoGitBlame(const wxString& args, const wxString& repoRoot); // Called by OnGitBlame or the git blame dialog
+    /// Path of the active editor's file relative to its own repository (empty when none or
+    /// outside every known repository)
     wxString GetEditorRelativeFilepath() const; // Called by OnGitBlame or the git blame dialog
 
     /**

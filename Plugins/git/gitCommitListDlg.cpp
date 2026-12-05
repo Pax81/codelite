@@ -75,7 +75,17 @@ GitCommitListDlg::GitCommitListDlg(wxWindow* parent, const wxString& workingDir,
 }
 
 /*******************************************************************************/
-GitCommitListDlg::~GitCommitListDlg() { m_git->m_commitListDlg = nullptr; }
+GitCommitListDlg::~GitCommitListDlg()
+{
+    // Only detach the plugin's cached pointer while this dialog still is it: GitPlugin
+    // destroys + recreates the cached dialog when the target repository changes (multi-repo
+    // Phase 5), and the destructor of the deferred-destroyed old dialog must not detach the
+    // newly created one
+    if (m_git->m_commitListDlg == this) {
+        m_git->m_commitListDlg = nullptr;
+        m_git->m_commitListDlgRepo.Clear();
+    }
+}
 
 /*******************************************************************************/
 void GitCommitListDlg::SetCommitList(const wxString& commits)
@@ -207,7 +217,8 @@ void GitCommitListDlg::OnRevertCommit(wxCommandEvent& e)
                        this) != wxYES) {
         return;
     }
-    m_git->CallAfter(&GitPlugin::RevertCommit, commitID);
+    // Multi-repo Phase 5: revert inside the repository this dialog is bound to
+    m_git->CallAfter(&GitPlugin::RevertCommit, m_workingDir, commitID);
 }
 
 void GitCommitListDlg::OnClose(wxCloseEvent& event)
@@ -275,8 +286,10 @@ void GitCommitListDlg::OnSearchCommitList(wxCommandEvent& event)
     m_Filter = filter;
 
     if (m_Filter.empty()) {
-        wxCommandEvent e; // A search-filter has been removed, so reload
-        m_git->OnCommitList(e);
+        // A search-filter has been removed, so reload the first page of this dialog's
+        // repository (multi-repo Phase 5: the fetch keeps running where the dialog is bound)
+        m_skip = 0;
+        m_git->FetchNextCommits(m_skip, wxEmptyString, m_workingDir);
         return;
     }
 
@@ -286,7 +299,7 @@ void GitCommitListDlg::OnSearchCommitList(wxCommandEvent& event)
     m_history.clear();
     m_commitList.clear();
 
-    m_git->FetchNextCommits(m_skip, m_Filter);
+    m_git->FetchNextCommits(m_skip, m_Filter, m_workingDir);
 }
 
 wxString GitCommitListDlg::GetFilterString() const
@@ -328,7 +341,8 @@ void GitCommitListDlg::OnNext(wxCommandEvent& event)
     if (m_history.count(m_skip)) {
         SetCommitList(m_history.find(m_skip)->second);
     } else {
-        m_git->FetchNextCommits(m_skip, m_Filter);
+        // paging continues in the repository this dialog is bound to (multi-repo Phase 5)
+        m_git->FetchNextCommits(m_skip, m_Filter, m_workingDir);
     }
 }
 

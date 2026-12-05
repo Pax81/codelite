@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <unordered_set>
+#include <wx/arrstr.h>
 #include <wx/dir.h>
 #include <wx/filename.h>
 
@@ -73,6 +74,20 @@ bool PathEq(const wxString& a, const wxString& b)
 /// Number of path separators, used to sort shallow paths first
 size_t PathDepth(const wxString& path) { return std::count(path.begin(), path.end(), wxUniChar('/')); }
 
+/// True when path equals prefix or lies inside the prefix directory — matched on directory
+/// boundaries only (/foo/bar matches the prefix /foo, /foo/ba does not), case-insensitive on
+/// Windows. Both sides must be normalized (GitReposList::NormalizePath)
+bool IsSameOrInside(const wxString& path, const wxString& prefix)
+{
+    if (path.length() < prefix.length() || !PathEq(path.Left(prefix.length()), prefix)) {
+        return false;
+    }
+    if (path.length() == prefix.length()) {
+        return true;
+    }
+    return path[prefix.length()] == '/' || prefix.EndsWith("/");
+}
+
 } // namespace
 
 wxString GitReposList::NormalizePath(const wxString& path)
@@ -112,13 +127,31 @@ bool GitReposList::Add(const wxString& repoPath)
     return true;
 }
 
-void GitReposList::Discover(const wxString& workspacePath, int maxDepth)
+void GitReposList::Discover(const wxString& workspacePath, int maxDepth, const wxArrayString& excludePaths)
 {
     Clear();
 
     const wxString ws = NormalizePath(workspacePath);
     if (ws.empty() || !wxFileName::DirExists(ws)) {
         return;
+    }
+
+    // Normalize the exclude list once: full paths are used as they are, relative entries are
+    // taken relative to the workspace folder. An entry pointing below a scanned folder
+    // excludes just that sub-tree, one outside the workspace is inert
+    std::vector<wxString> excludes;
+    for (const auto& entry : excludePaths) {
+        if (entry.empty()) {
+            continue;
+        }
+        wxFileName f(entry);
+        if (f.IsRelative()) {
+            f = wxFileName(ws, entry);
+        }
+        const wxString excl = NormalizePath(f.GetFullPath());
+        if (!excl.empty()) {
+            excludes.push_back(excl);
+        }
     }
 
     struct Item {
@@ -160,7 +193,14 @@ void GitReposList::Discover(const wxString& workspacePath, int maxDepth)
         while (cont) {
             if (!IsSkippedFolder(childName)) {
                 const wxString child = NormalizePath(dir + wxFILE_SEP_PATH_UNIX + childName);
-                if (!child.empty() && visited.insert(child).second) {
+                bool excluded = false;
+                for (const auto& excl : excludes) {
+                    if (IsSameOrInside(child, excl)) {
+                        excluded = true;
+                        break;
+                    }
+                }
+                if (!excluded && !child.empty() && visited.insert(child).second) {
                     queue.push_back({child, queue[i].m_depth + 1});
                 }
             }

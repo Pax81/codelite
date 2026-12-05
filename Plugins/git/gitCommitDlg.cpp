@@ -226,7 +226,9 @@ void GitCommitDlg::OnCommitHistory(wxCommandEvent& event)
     wxString commitHash = dlg.GetSelection().BeforeFirst(' ');
     if (!commitHash.empty()) {
         wxString selectedCommit;
-        m_plugin->DoExecuteCommandSync("log -1 --pretty=format:\"%B\" " + commitHash, &selectedCommit);
+        // Multi-repo Phase 5: the history belongs to the repository being committed — read the
+        // selected commit there, not in the primary one
+        m_plugin->DoExecuteCommandSync("log -1 --pretty=format:\"%B\" " + commitHash, &selectedCommit, m_workingDir);
         if (!selectedCommit.empty()) {
             m_stcCommitMessage->SetText(selectedCommit);
         }

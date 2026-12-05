@@ -26,6 +26,7 @@
 #pragma once
 
 #include <vector>
+#include <wx/arrstr.h>
 #include <wx/string.h>
 
 /**
@@ -45,8 +46,10 @@ public:
     /// itself is added when it is a repo, so RepoFor() resolves files of the root repo too.
     /// Hidden folders and folders from a fixed skip list (at least node_modules) are never
     /// entered, duplicate RealPath() hits (symlinks) are dropped and the walk is bounded
-    /// by a budget of visited directories. Clears any previous content.
-    void Discover(const wxString& workspacePath, int maxDepth);
+    /// by a budget of visited directories. excludePaths (the per-workspace
+    /// "SubReposExclude" setting — full paths, or paths relative to workspacePath) name
+    /// folders the walk never enters either. Clears any previous content.
+    void Discover(const wxString& workspacePath, int maxDepth, const wxArrayString& excludePaths = {});
 
     /// Add a single repository to the list (normalized + deduplicated).
     /// Returns true when it was added, false when it was already known or invalid.

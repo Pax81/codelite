@@ -153,6 +153,31 @@ TEST_SUITE("GitReposList")
         CHECK(RelPaths(list, tree.Root()) == std::vector<wxString>({"app1", "wt", "libs/libX", "a/b/c/deep"}));
     }
 
+    TEST_CASE("Discover honors the exclude list (SubReposExclude)")
+    {
+        TempTree tree("exclude");
+        tree.MkGitDir("app1");
+        tree.MkGitDir("vendor/huge/sub-repo"); // the parent is excluded: never reached
+        tree.MkGitDir("deep/nested/repo");     // the repo itself is excluded by full path
+
+        GitReposList list;
+        wxArrayString exclude;
+        exclude.Add("vendor/huge");                // relative to the workspace folder
+        exclude.Add(tree.Abs("deep/nested/repo")); // full path
+        exclude.Add("");                           // empty entries are inert
+        list.Discover(tree.Root(), 3, exclude);
+
+        CHECK(RelPaths(list, tree.Root()) == std::vector<wxString>({"app1"}));
+        CHECK(list.RepoFor(tree.Abs("vendor/huge/sub-repo/f.cpp")).IsEmpty());
+        CHECK(list.RepoFor(tree.Abs("deep/nested/repo/f.cpp")).IsEmpty());
+
+        // Without the exclude list the same scan finds all three (shallowest first, then by
+        // name: the two depth-3 repos sort deep/... before vendor/...)
+        list.Discover(tree.Root(), 3);
+        CHECK(RelPaths(list, tree.Root()) ==
+              std::vector<wxString>({"app1", "deep/nested/repo", "vendor/huge/sub-repo"}));
+    }
+
     TEST_CASE("RepoFor routes files to the owning repo")
     {
         TempTree tree("route");

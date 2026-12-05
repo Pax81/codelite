@@ -36,6 +36,7 @@
 
 #include <map>
 #include <vector>
+#include <wx/arrstr.h>
 #include <wx/colour.h>
 #include <wx/event.h>
 
@@ -125,6 +126,14 @@ public:
     int GetSubReposDepth() const { return m_subReposDepth; }
     void SetSubReposDepth(int depth) { m_subReposDepth = depth; }
 
+    /// Folders the scan never enters (full path, or relative to the workspace folder)
+    const wxArrayString& GetSubReposExclude() const { return m_subReposExclude; }
+    void SetSubReposExclude(const wxArrayString& exclude) { m_subReposExclude = exclude; }
+
+    /// Repositories used even when the scan does not find them (e.g. below the max depth)
+    const wxArrayString& GetSubReposInclude() const { return m_subReposInclude; }
+    void SetSubReposInclude(const wxArrayString& include) { m_subReposInclude = include; }
+
     void FromJSON(const JSONItem& json);
     void ToJSON(JSONItem& arr) const;
 
@@ -134,6 +143,8 @@ protected:
     wxStringMap_t m_userEnteredRepoPath;
     wxString m_scanSubRepos;
     int m_subReposDepth = 3;
+    wxArrayString m_subReposExclude;
+    wxArrayString m_subReposInclude;
 };
 
 using GitWorkspaceMap_t = std::unordered_map<wxString, GitWorkspace>;
@@ -275,6 +286,12 @@ public:
     /// Max sub-folder depth of the repository scan (default 3)
     int GetSubReposDepth(const wxString& workspaceName);
     void SetSubReposDepth(const wxString& workspaceName, int depth);
+    /// Folders the scan never enters (full path, or relative to the workspace folder)
+    wxArrayString GetSubReposExclude(const wxString& workspaceName);
+    void SetSubReposExclude(const wxString& workspaceName, const wxArrayString& exclude);
+    /// Repositories used even when the scan does not find them (e.g. below the max depth)
+    wxArrayString GetSubReposInclude(const wxString& workspaceName);
+    void SetSubReposInclude(const wxString& workspaceName, const wxArrayString& include);
 
     void FromJSON(const JSONItem& json) override;
     JSONItem ToJSON() const override;

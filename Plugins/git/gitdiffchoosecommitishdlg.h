@@ -31,7 +31,9 @@ class IProcess;
 class GitDiffChooseCommitishDlg : public GitDiffChooseCommitishDlgBase
 {
 public:
-    GitDiffChooseCommitishDlg(wxWindow* parent, GitPlugin* plugin);
+    /// @p workingDir is the repository to list branches / tags / commits from — the GitDiffDlg
+    /// passes its own binding (multi-repo Phase 5), not the plugin's primary repository
+    GitDiffChooseCommitishDlg(wxWindow* parent, GitPlugin* plugin, const wxString& workingDir);
     ~GitDiffChooseCommitishDlg() override;
 
     wxString GetFirstCommit() const { return m_textFirst->GetValue() + GetAncestorSetting(m_spinCtrl1); }
@@ -40,6 +42,7 @@ public:
 
 protected:
     GitPlugin* m_plugin;
+    wxString m_workingDir;
     IProcess* m_process;
 
     int m_selectedRadio1;

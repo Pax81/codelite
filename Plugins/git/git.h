@@ -51,6 +51,7 @@
 #include <optional>
 #include <queue>
 #include <set>
+#include <unordered_map>
 #include <vector>
 #include <wx/progdlg.h>
 #if USE_SFTP
@@ -66,24 +67,48 @@ class GitChangesProvider;
 #define GIT_TAB_NAME "Git"
 
 /**
+ * @brief Fired when the repositories known to GitPlugin changed — the sub-directory scan ran
+ * or DoSetRepoPath() added the primary repository to the list.
+ *
+ * Plugin-local event (docs/git_subrepositories.md §4.4): the producer and the consumers live
+ * inside this DLL, so it is deliberately not exported from libcodelite. No payload —
+ * consumers re-read GitPlugin's repository state. GitPlugin itself binds to it to re-show
+ * the status-bar branch of the repository the branch UI follows.
+ */
+wxDECLARE_EVENT(wxEVT_GIT_REPOS_CHANGED, clCommandEvent);
+
+/**
+ * @brief Event-string marker the toolbar dropdowns' **All repositories** entry adds to the
+ * pull / push / rebase command (multi-repo Phase 5, docs/git_subrepositories.md).
+ *
+ * GitPlugin strips the marker and queues the action once **per repository** instead of
+ * running it in the current one alone: m_gitActionQueue is sequential and
+ * gitAction::workingDirectory carries the target of every entry, so no per-repository
+ * re-entry point is needed.
+ */
+inline const wxString kGitAllReposMarker("@@all-repositories@@");
+
+/**
  * @brief State of the composite multi-repository refresh batch (action == gitRefreshBatch).
  *
  * One queue entry runs `git ls-files` (optionally), `git ls-files -m` and `git status -s`
  * once **per discovered repository** (with the repository as working directory) and updates
- * the modified-files cache and the Git view once, after the whole batch finished. The state
- * is held by std::shared_ptr so that the copies GitPlugin takes of the queue entry while
- * processing keep referring to the same state.
+ * the per-repository modified-files cache and the Git view once, after the whole batch
+ * finished. The state is held by std::shared_ptr so that the copies GitPlugin takes of the
+ * queue entry while processing keep referring to the same state.
  */
 struct ReposRefreshBatch {
     struct Repo {
         wxString root;          ///< the repository the steps run in
         wxString statusOutput;  ///< collected output of `git status -s`
         wxString listAllOutput; ///< collected output of `git ls-files` (includeListAll only)
-        bool failed = false;    ///< a step hit fatal/error output: the repo was skipped
+        /// collected output of `git ls-files -m`, absolute paths — kept **per repository** so
+        /// the branch-switch guard sees only the files of the repository it switches
+        wxStringSet_t modifiedFiles;
+        bool failed = false; ///< a step hit fatal/error output: the repo was skipped
     };
 
     std::vector<Repo> repos;       ///< the repositories of GitReposList, in list order
-    wxStringSet_t modifiedFiles;   ///< accumulated `git ls-files -m`, absolute paths
     size_t repoIdx = 0;            ///< the repository the running step belongs to
     int step = 0;                  ///< 0 = ls-files (only when includeListAll), 1 = ls-files -m, 2 = status
     bool includeListAll = false;   ///< run `git ls-files` per repo too (InitDefaults / DoRefreshView)
@@ -179,9 +204,17 @@ class GitPlugin : public IPlugin
         gitRefreshBatch,
     };
 
-    wxArrayString m_localBranchList;
-    wxArrayString m_remoteBranchList;
-    wxStringSet_t m_modifiedFiles;
+    /// Local branches **per repository** (the repository's own current branch already
+    /// removed), keyed by normalized repository root like m_branches. Fetched once per
+    /// repository by AddDefaultActions() and re-fetched after a branch create/switch in that
+    /// repository — no git run is needed when the editor moves to another repository
+    std::unordered_map<wxString, wxArrayString> m_localBranchLists;
+    /// Remote branches **per repository** (same fetch rule as m_localBranchLists)
+    std::unordered_map<wxString, wxArrayString> m_remoteBranchLists;
+    /// Modified files (`git ls-files -m`, absolute paths) **per repository**, keyed by
+    /// normalized repository root, so the "Modified files found! Commit them first"
+    /// branch-switch guard checks only the repository it is about to switch
+    std::unordered_map<wxString, wxStringSet_t> m_modifiedFiles;
     bool m_addedFiles;
     wxArrayString m_remotes;
     wxColour m_colourTrackedFile;
@@ -196,6 +229,11 @@ class GitPlugin : public IPlugin
     /// True when the sub-directory repository scan is enabled for the current workspace
     /// (the tri-state auto setting resolves to on only when the workspace root is not a repo)
     bool m_subReposEnabled = false;
+    /// Current branch **per repository** (`git branch --no-color` output parsed), keyed by
+    /// normalized repository root (see RepoKey())
+    std::unordered_map<wxString, wxString> m_branches;
+    /// m_branches of the **primary** repository — a mirror kept so the code paths still
+    /// bound to the primary repository (the pull/rebase prompt) work without churn
     wxString m_currentBranch;
     std::list<gitAction> m_gitActionQueue;
     wxTimer m_progressTimer;
@@ -218,6 +256,10 @@ class GitPlugin : public IPlugin
     GitView* m_console;
     wxString m_workspace_file;
     GitCommitListDlg* m_commitListDlg;
+    /// The repository m_commitListDlg was created for: the dialog binds to its working
+    /// directory, so it is destroyed + recreated when a commit list is requested for another
+    /// repository (multi-repo Phase 5, see CommitListDlgFor())
+    wxString m_commitListDlgRepo;
     wxArrayString m_filesSelected;
     wxString m_selectedFolder;
     clCommandProcessor* m_commandProcessor;
@@ -254,7 +296,10 @@ private:
     void AddDefaultActions();
     void LoadDefaultGitCommands(GitEntry& data, bool overwrite = false);
     void ProcessGitActionQueue();
-    void DoShowCommitDialog(const wxString& diff, wxString& commitArgs);
+    /// Shows the commit dialog for @p repo — the repository the diff came from and the one
+    /// being committed (multi-repo Phase 5): the log commands below and the gitCommit action
+    /// that carries the resulting commitArgs run there
+    void DoShowCommitDialog(const wxString& diff, wxString& commitArgs, const wxString& repo);
     void DoRefreshView(bool ensureVisible);
 
     // ---- multi-repository support ----
@@ -282,6 +327,23 @@ private:
     /// plugin has no registered repository at all)
     std::vector<std::pair<wxString, wxArrayString>> GroupFilesByRepoOrFolder(const wxArrayString& absPaths) const;
 
+    /// The repositories whole-workspace commands iterate over: the discovered list, or the
+    /// primary repository when no list exists (plain single-repo workspace, remote workspace)
+    std::vector<wxString> ActionableRepos() const;
+    /// Queues @p action once per repository (gitAction::workingDirectory carries the target,
+    /// the queue runs the entries sequentially) — the toolbar dropdowns' "All repositories"
+    /// behavior (multi-repo Phase 5). A pull / rebase wraps every repository that has
+    /// modified files with gitStash / gitStashPop
+    void QueueActionForAllRepos(int action, const wxString& args = wxEmptyString);
+    /// True when @p repo has something for `git stash` to stash: the following
+    /// `git stash pop` would otherwise pop an unrelated entry from that repository's stash
+    /// list, since a no-op `git stash` creates none
+    bool RepoNeedsStash(const wxString& repo) const;
+    /// The cached commit-list dialog, re-targeted to @p repo first when it was built for
+    /// another repository: the dialog binds to its creation working directory, so without
+    /// destroy + recreate it would keep showing (and reverting in) another repository
+    GitCommitListDlg* CommitListDlgFor(const wxString& repo);
+
     /// Workspace management
     bool IsWorkspaceOpened() const;
     wxString GetCommitMessageFile() const;
@@ -289,6 +351,33 @@ private:
     void FinishGitListAction(const gitAction& ga);
     void ListBranchAction(const gitAction& ga);
     void GetCurrentBranchAction(const gitAction& ga);
+    /// Stores the branch of one repository (the working directory the gitBranchCurrent action
+    /// ran in) and updates the status bar — but only when that repository is the one the
+    /// branch UI follows (ActiveRepoRoot()); otherwise the last repository of a
+    /// per-repository batch would win the status bar
+    void SetRepoBranch(const wxString& repo, const wxString& branch);
+    /// The single write point of the status-bar branch text: m_branches of ActiveRepoRoot() —
+    /// a cheap map lookup, no git run
+    void UpdateStatusBarBranch();
+    /// Queues the current branch plus `git branch` / `git branch -r` for @p repo: a branch
+    /// create/switch in that repository invalidates its stored lists, which AddDefaultActions()
+    /// otherwise fetches only for repositories missing them. The branch runs first so the
+    /// re-fetched lists drop the new current branch
+    void QueueBranchListRefresh(const wxString& repo);
+    /// Map key of a repository root: normalized the way GitReposList stores its roots, so the
+    /// primary repository (possibly a user-entered, un-normalized path) matches the scan
+    /// results and the CurrentRepoRoot() answers. Remote workspaces keep their remote paths
+    /// un-normalized (RealPath() would mangle them, and m_repos stays empty there anyway)
+    wxString RepoKey(const wxString& repo) const;
+    /// The repository the branch UI follows — status bar and branch menus: the repository of
+    /// the active editor, the primary repository when no editor is open or its file belongs
+    /// to no known repository
+    wxString ActiveRepoRoot() const;
+    /// The branches known for one repository (empty answer when never fetched / unknown repo)
+    const wxArrayString& LocalBranchesOf(const wxString& repo) const;
+    const wxArrayString& RemoteBranchesOf(const wxString& repo) const;
+    /// The modified files of one repository (empty when unknown)
+    const wxStringSet_t& RepoModifiedFiles(const wxString& repo) const;
     /// Imports new/changed files of one repository (the `git ls-files` output
     /// @p listAllOutput of @p repoRoot) into the active project
     void UpdateFileTree(const wxString& repoRoot, const wxString& listAllOutput);
@@ -309,6 +398,16 @@ private:
     /// updates m_subReposEnabled (git.conf ScanSubRepos / SubReposDepth). Skipped for
     /// remote workspaces. Must run before DoSetRepoPath()
     void DoScanSubRepos();
+    /// The workspace name for the per-workspace git.conf keys (file name of the .workspace
+    /// file, without extension — identical to what IManager::GetWorkspace()->
+    /// GetWorkspaceFileName().GetName() used to return whenever that was populated, so
+    /// existing git.conf entries keep matching). Derived from the plugin's own
+    /// m_workspace_file instead: it is set from the wxEVT_WORKSPACE_OPENED string, and the
+    /// workspace object's file name can be empty for workspaces whose file the workspace
+    /// object does not track — while m_workspace_file is also what the scan root
+    /// (GetDirFromPath(m_workspace_file)) is based on, so name and root always agree.
+    /// Returns "" when no workspace is open
+    wxString WorkspaceName() const;
     void DoRecoverFromGitCommandError(bool clear_queue = true);
     void DoLoadBlameInfo(bool clearCache);
     void DoUpdateBlameInfo(const wxString& info, const wxString& fullpath);
@@ -387,6 +486,9 @@ private:
     void OnEditorModifiedForMarkers(clCommandEvent& e);
     void OnInitDoneForMarkers(wxCommandEvent& e);
     void OnGitConfigChanged(wxCommandEvent& e);
+    /// wxEVT_GIT_REPOS_CHANGED consumer: the repository list changed, re-show the status-bar
+    /// branch of the repository the branch UI follows
+    void OnReposChanged(clCommandEvent& e);
     /// Applies the show-change-markers setting and clears / refreshes the overlays on an
     /// on<->off transition. Idempotent.
     void DoUpdateChangeMarkersSetting(bool show);
@@ -448,8 +550,11 @@ public:
      * @brief fetch the next 100 commits (skip 'skip' first commits)
      * and show them in the commit list dialog
      * @param skip number of first commits to skip
+     * @param workingDir the repository to fetch the history from — the commit-list dialog
+     * passes its own binding (multi-repo Phase 5), so paging / filtering a second
+     * repository's history cannot run in the primary one
      */
-    void FetchNextCommits(int skip, const wxString& args);
+    void FetchNextCommits(int skip, const wxString& args, const wxString& workingDir);
 
     GitView* GetConsole() { return m_console; }
     IProcess* GetProcess() { return m_process; }
@@ -481,7 +586,10 @@ public:
     /// Runs `git add` once per repository that owns at least one of the (@b absolute) @p files
     void AddFiles(const wxArrayString& files) { DoAddFiles(files); }
 
-    void RevertCommit(const wxString& commitId);
+    /// Reverts @p commitId inside @p repo — the repository the commit-list dialog that
+    /// triggered it is bound to (multi-repo Phase 5: the revert must not run in the primary
+    /// repository when the dialog shows another repository's history)
+    void RevertCommit(const wxString& repo, const wxString& commitId);
 
     void ResetFiles(const wxArrayString& files) { DoResetFiles(files); }
 

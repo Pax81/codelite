@@ -436,6 +436,38 @@ void GitEntry::SetSubReposDepth(const wxString& workspaceName, int depth)
     GetWorkspaceEntry(workspaceName).SetSubReposDepth(depth);
 }
 
+wxArrayString GitEntry::GetSubReposExclude(const wxString& workspaceName)
+{
+    if (workspaceName.empty()) {
+        return wxArrayString();
+    }
+    return GetWorkspaceEntry(workspaceName).GetSubReposExclude();
+}
+
+void GitEntry::SetSubReposExclude(const wxString& workspaceName, const wxArrayString& exclude)
+{
+    if (workspaceName.empty()) {
+        return;
+    }
+    GetWorkspaceEntry(workspaceName).SetSubReposExclude(exclude);
+}
+
+wxArrayString GitEntry::GetSubReposInclude(const wxString& workspaceName)
+{
+    if (workspaceName.empty()) {
+        return wxArrayString();
+    }
+    return GetWorkspaceEntry(workspaceName).GetSubReposInclude();
+}
+
+void GitEntry::SetSubReposInclude(const wxString& workspaceName, const wxArrayString& include)
+{
+    if (workspaceName.empty()) {
+        return;
+    }
+    GetWorkspaceEntry(workspaceName).SetSubReposInclude(include);
+}
+
 void GitCommandsEntries::FromJSON(const JSONItem& json)
 {
     m_commands.clear();
@@ -486,6 +518,8 @@ void GitWorkspace::FromJSON(const JSONItem& json)
     m_userEnteredRepoPath = json.namedObject("m_userEnteredRepoPath").toStringMap();
     m_scanSubRepos = json.namedObject("ScanSubRepos").toString();
     m_subReposDepth = json.namedObject("SubReposDepth").toInt(m_subReposDepth);
+    m_subReposExclude = json.namedObject("SubReposExclude").toArrayString();
+    m_subReposInclude = json.namedObject("SubReposInclude").toArrayString();
 }
 
 void GitWorkspace::ToJSON(JSONItem& arr) const
@@ -497,6 +531,8 @@ void GitWorkspace::ToJSON(JSONItem& arr) const
         json.addProperty("m_userEnteredRepoPath", m_userEnteredRepoPath);
         json.addProperty("ScanSubRepos", m_scanSubRepos);
         json.addProperty("SubReposDepth", m_subReposDepth);
+        json.addProperty("SubReposExclude", m_subReposExclude);
+        json.addProperty("SubReposInclude", m_subReposInclude);
         arr.arrayAppend(std::move(json));
     }
 }

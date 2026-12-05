@@ -39,17 +39,36 @@ class GitSettingsDlg : public GitSettingsDlgBase
 {
     wxString m_userEnteredRepoPath;
     const wxString m_projectNameHash;
+    /// The workspace whose sub-repository scan settings this dialog edits (they are stored per
+    /// workspace, not per workspace + project hash). Empty (remote workspaces) = no such
+    /// settings: the Sub-Repos page is then removed from the treebook
+    const wxString m_workspaceName;
+
+    // The scan settings as they were when the dialog opened, to detect a change on OK
+    wxString m_initialScanSubRepos;
+    int m_initialSubReposDepth = 3;
+    wxArrayString m_initialSubReposExclude;
+    wxArrayString m_initialSubReposInclude;
+    bool m_scanSettingsChanged = false;
 
 public:
     GitSettingsDlg(wxWindow* parent,
                    const wxString& localRepoPath,
                    const wxString& userEnteredRepoPath,
-                   const wxString& projectNameHash);
+                   const wxString& projectNameHash,
+                   const wxString& workspaceName);
     ~GitSettingsDlg() override = default;
 
     const wxString GetNewGitRepoPath() const { return m_userEnteredRepoPath; }
 
+    /// True when the OK click changed any of the per-workspace sub-repository scan settings
+    bool IsScanSettingsChanged() const { return m_scanSettingsChanged; }
+
 protected:
     void OnLocalRepoUI(wxUpdateUIEvent& event) override;
     void OnOK(wxCommandEvent& event) override;
+    void OnAddSubRepoExclude(wxCommandEvent& event) override;
+    void OnRemoveSubRepoExclude(wxCommandEvent& event) override;
+    void OnAddSubRepoInclude(wxCommandEvent& event) override;
+    void OnRemoveSubRepoInclude(wxCommandEvent& event) override;
 };

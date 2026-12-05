@@ -82,8 +82,9 @@ void GitDiffDlg::CreateDiff()
 
     wxString command = PrepareCommand();
     m_plugin->DisplayMessage("GitDiff: " + command);
-    m_process = m_plugin->AsyncRunGit(
-        this, command, IProcessCreateDefault | IProcessWrapInShell, m_plugin->GetRepositoryPath());
+    // Multi-repo Phase 5: the diff runs in the repository the dialog was opened for — not in
+    // the primary one
+    m_process = m_plugin->AsyncRunGit(this, command, IProcessCreateDefault | IProcessWrapInShell, m_workingDir);
 }
 
 wxString GitDiffDlg::PrepareCommand() const
@@ -147,7 +148,9 @@ void GitDiffDlg::OnChangeFile(wxCommandEvent& e)
 
 void GitDiffDlg::OnChoseCommits(wxCommandEvent& event)
 {
-    GitDiffChooseCommitishDlg dlg(this, m_plugin);
+    // The branch / tag / commit lists are read from the repository this dialog shows (multi-
+    // repo Phase 5)
+    GitDiffChooseCommitishDlg dlg(this, m_plugin, m_workingDir);
     if (dlg.ShowModal() == wxID_OK) {
         wxString commit1 = dlg.GetFirstCommit();
         wxString joiner = dlg.GetJoiner(); // May be ' ' or '...'

@@ -35,9 +35,10 @@
 
 #include <wx/tokenzr.h>
 
-GitDiffChooseCommitishDlg::GitDiffChooseCommitishDlg(wxWindow* parent, GitPlugin* plugin)
+GitDiffChooseCommitishDlg::GitDiffChooseCommitishDlg(wxWindow* parent, GitPlugin* plugin, const wxString& workingDir)
     : GitDiffChooseCommitishDlgBase(parent)
     , m_plugin(plugin)
+    , m_workingDir(workingDir)
     , m_selectedRadio1(3)
     , m_selectedRadio2(3)
     , m_activeChoice1(m_choiceCommit1)
@@ -78,7 +79,7 @@ GitDiffChooseCommitishDlg::GitDiffChooseCommitishDlg(wxWindow* parent, GitPlugin
             m_choiceBranch1->Set(items);
         },
         IProcessCreateDefault | IProcessWrapInShell,
-        m_plugin->GetRepositoryPath());
+        m_workingDir);
 
     m_plugin->AsyncRunGitWithCallback(
         " --no-pager tag",
@@ -88,7 +89,7 @@ GitDiffChooseCommitishDlg::GitDiffChooseCommitishDlg(wxWindow* parent, GitPlugin
             m_choiceTag2->Set(items);
         },
         IProcessCreateDefault | IProcessWrapInShell,
-        m_plugin->GetRepositoryPath());
+        m_workingDir);
 
     // Restrict the commits to 1000: filling a wxChoice with many more froze CodeLite for several minutes
     // and in any case, selecting one particular commit out of hundreds is not easy!
@@ -100,7 +101,7 @@ GitDiffChooseCommitishDlg::GitDiffChooseCommitishDlg(wxWindow* parent, GitPlugin
             m_choiceCommit2->Set(items);
         },
         IProcessCreateDefault | IProcessWrapInShell,
-        m_plugin->GetRepositoryPath());
+        m_workingDir);
 }
 
 GitDiffChooseCommitishDlg::~GitDiffChooseCommitishDlg()
@@ -242,7 +243,7 @@ void GitDiffChooseCommitishDlg::OnBranch1Changed(wxCommandEvent& event)
             m_choiceCommit1->Set(items);
         },
         IProcessCreateDefault | IProcessWrapInShell,
-        m_plugin->GetRepositoryPath());
+        m_workingDir);
 }
 void GitDiffChooseCommitishDlg::OnBranch2Changed(wxCommandEvent& event)
 {
@@ -258,5 +259,5 @@ void GitDiffChooseCommitishDlg::OnBranch2Changed(wxCommandEvent& event)
             m_choiceCommit2->Set(items);
         },
         IProcessCreateDefault | IProcessWrapInShell,
-        m_plugin->GetRepositoryPath());
+        m_workingDir);
 }

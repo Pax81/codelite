@@ -62,6 +62,10 @@
 
 namespace
 {
+/// Menu id of the toolbar dropdowns' "All repositories" entry (multi-repo Phase 5) — it must
+/// stay outside the 0..N range GitView::OnDropDownMenuEvent uses for the command variants
+int kIdGitAllRepos = wxNewId();
+
 enum class eGitFile {
     kUnknown = -1,
     kNewFile,
@@ -70,6 +74,24 @@ enum class eGitFile {
     kUntrackedFile,
     kRenamedFile,
 };
+
+/// True when at least one selected row of @p list is a **file** row (item data set). The
+/// repository header rows of a multi-repo workspace carry no data: none of the context-menu
+/// entries apply to them, and the selection may still contain one at this point (it is
+/// deselected only once the selection-changed event is processed)
+bool HasSelectedFileRows(wxDataViewListCtrl* list)
+{
+    wxDataViewItemArray items;
+    if (list->GetSelections(items) == 0) {
+        return false;
+    }
+    for (const auto& item : items) {
+        if (list->GetItemData(item) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 class GitClientData
 {
@@ -194,6 +216,9 @@ GitView::GitView(wxWindow* parent, GitPlugin* git)
         m_toolbar, XRCID("git_commit"), _("Commit"), images->LoadBitmap("git-commit"), _("Commit local changes"));
     clAuiToolBarArt::AddTool(
         m_toolbar, XRCID("git_push"), _("Push"), images->LoadBitmap("up"), _("Push local changes"));
+    // Multi-repo Phase 5: the dropdown arrow offers the "All repositories" push; in a
+    // single-repository workspace it behaves like the button itself (see DoOnDropdown())
+    m_toolbar->SetToolDropDown(XRCID("git_push"), true);
 
     clAuiToolBarArt::AddTool(
         m_toolbar, XRCID("git_pull"), _("Pull"), images->LoadBitmap("pull"), _("Pull remote changes"));
@@ -222,6 +247,7 @@ GitView::GitView(wxWindow* parent, GitPlugin* git)
     m_toolbar->Realize();
     m_toolbar->Bind(wxEVT_AUITOOLBAR_TOOL_DROPDOWN, &GitView::OnGitPullDropdown, this, XRCID("git_pull"));
     m_toolbar->Bind(wxEVT_AUITOOLBAR_TOOL_DROPDOWN, &GitView::OnGitRebaseDropdown, this, XRCID("git_rebase"));
+    m_toolbar->Bind(wxEVT_AUITOOLBAR_TOOL_DROPDOWN, &GitView::OnGitPushDropdown, this, XRCID("git_push"));
     m_statusBar = new IndicatorPanel(this, _("Ready"));
     GetSizer()->Add(m_statusBar, wxSizerFlags(0).Expand());
     GetSizer()->Fit(this);
@@ -253,6 +279,13 @@ GitView::GitView(wxWindow* parent, GitPlugin* git)
 
     ::AdjustDataViewAlternateColour(m_dvListCtrl);
     ::AdjustDataViewAlternateColour(m_dvListCtrlUnversioned);
+
+    // Keep the repository header rows of a multi-repo workspace (UpdateTreeView()) out of the
+    // selection. The handlers are owned by the controls themselves, no Unbind() is needed
+    m_dvListCtrl->Bind(
+        wxEVT_DATAVIEW_SELECTION_CHANGED, [this](wxDataViewEvent&) { DoKeepHeaderRowsUnselected(m_dvListCtrl); });
+    m_dvListCtrlUnversioned->Bind(wxEVT_DATAVIEW_SELECTION_CHANGED,
+                                  [this](wxDataViewEvent&) { DoKeepHeaderRowsUnselected(m_dvListCtrlUnversioned); });
 }
 
 GitView::~GitView()
@@ -262,6 +295,7 @@ GitView::~GitView()
     EventNotifier::Get()->Unbind(wxEVT_WORKSPACE_CLOSED, &GitView::OnWorkspaceClosed, this);
     m_toolbar->Unbind(wxEVT_AUITOOLBAR_TOOL_DROPDOWN, &GitView::OnGitPullDropdown, this, XRCID("git_pull"));
     m_toolbar->Unbind(wxEVT_AUITOOLBAR_TOOL_DROPDOWN, &GitView::OnGitRebaseDropdown, this, XRCID("git_rebase"));
+    m_toolbar->Unbind(wxEVT_AUITOOLBAR_TOOL_DROPDOWN, &GitView::OnGitPushDropdown, this, XRCID("git_push"));
     EventNotifier::Get()->Unbind(wxEVT_SYS_COLOURS_CHANGED, &GitView::OnSysColoursChanged, this);
     EventNotifier::Get()->Unbind(wxEVT_OUTPUT_VIEW_TAB_CHANGED, &GitView::OnOutputViewTabChanged, this);
 }
@@ -373,6 +407,16 @@ void GitView::UpdateTreeView(const wxString& repoPath, const wxString& output, b
     };
     std::sort(lines.begin(), lines.end(), std::move(sort_cb));
 
+    // In a multi-repo workspace every repository block starts with a **header row** naming the
+    // repository (docs/git_subrepositories.md, Phase 3). The header row stores **no**
+    // GitClientData — every consumer skips rows without data — and DoKeepHeaderRowsUnselected()
+    // keeps it out of the selection: wxWidgets 3.3 cannot render a bold or truly unselectable
+    // wxDataViewListCtrl row, so the folder icon + repository path is all the styling there is.
+    // A repository without changes in a list contributes no row **and** no header there
+    const bool addHeaders = m_git->IsMultiRepo() && !repoPath.empty();
+    bool headerAddedModified = false;
+    bool headerAddedUnversioned = false;
+
     for (const auto& d : lines) {
         wxChar chX = d.prefix[0];
 
@@ -403,11 +447,24 @@ void GitView::UpdateTreeView(const wxString& repoPath, const wxString& output, b
 
         if (kind == eGitFile::kUntrackedFile) {
             // untracked
+            if (addHeaders && !headerAddedUnversioned) {
+                cols.clear();
+                cols.push_back(::MakeIconText(GetRepoDisplayName(repoPath), m_folderBmp));
+                m_dvListCtrlUnversioned->AppendItem(cols, 0);
+                headerAddedUnversioned = true;
+            }
             cols.clear();
             cols.push_back(MakeStdFileBitmapLabel(d.path));
             m_dvListCtrlUnversioned->AppendItem(cols, (wxUIntPtr) new GitClientData(d.absPath, kind, repoPath));
         } else {
             // modified
+            if (addHeaders && !headerAddedModified) {
+                cols.clear();
+                cols.push_back(wxString());
+                cols.push_back(::MakeIconText(GetRepoDisplayName(repoPath), m_folderBmp));
+                m_dvListCtrl->AppendItem(cols, 0);
+                headerAddedModified = true;
+            }
             cols.clear();
             cols.push_back(wxString() << chX);
             cols.push_back(MakeStdFileBitmapLabel(d.path));
@@ -419,10 +476,50 @@ void GitView::UpdateTreeView(const wxString& repoPath, const wxString& output, b
     m_dvListCtrl->Refresh();
 }
 
+wxString GitView::GetRepoDisplayName(const wxString& repoPath) const
+{
+    // GitView is a friend of GitPlugin — m_workspace_file is the workspace file path
+    const wxString& workspaceFile = m_git->m_workspace_file;
+    if (!workspaceFile.empty()) {
+        const wxString wsDir = wxFileName(workspaceFile).GetPath();
+        wxFileName rel(repoPath);
+        if (!wsDir.empty() && rel.MakeRelativeTo(wsDir)) {
+            if (!rel.GetFullPath().empty()) {
+                // repo inside the workspace: show the relative path ("app1", "libs/libX")
+                return rel.GetFullPath(wxPATH_UNIX);
+            }
+            // the repository **is** the workspace folder
+            return wxFileName(wsDir).GetFullName();
+        }
+    }
+    // repo outside the workspace (e.g. a user-entered path): the full path is the label
+    return repoPath;
+}
+
+void GitView::DoKeepHeaderRowsUnselected(wxDataViewListCtrl* list)
+{
+    if (m_updatingHeaderSelections) {
+        // Unselect() fires this handler again on some platforms
+        return;
+    }
+    wxDataViewItemArray items;
+    if (list->GetSelections(items) == 0) {
+        return;
+    }
+    m_updatingHeaderSelections = true;
+    for (const auto& item : items) {
+        if (list->GetItemData(item) == 0) {
+            // a repository header row: decoration, never data
+            list->Unselect(item);
+        }
+    }
+    m_updatingHeaderSelections = false;
+}
+
 void GitView::OnContextMenu(wxDataViewEvent& event)
 {
-    bool hasSelection = (m_dvListCtrl->GetSelectedItemsCount() > 0);
-    if (!hasSelection) {
+    // a repository header row must not pop the file menu up on its own
+    if (!HasSelectedFileRows(m_dvListCtrl)) {
         return;
     }
 
@@ -592,6 +689,31 @@ struct GitCommandData : public wxObject {
     int id;            // Holds the id of the command e.g. XRCID("git_pull")
 };
 
+void GitView::DoDispatchToolbarCommand(int toolId, const wxString& commandString)
+{
+    // GitView is a friend of GitPlugin: OnPull / OnPush / OnRebase are private. Calling them
+    // directly (instead of posting a menu event) keeps the command inside the git plugin — a
+    // posted event would have to travel up the window chain to reach its handlers
+    wxCommandEvent e(wxEVT_MENU, toolId);
+    e.SetString(commandString);
+    if (toolId == XRCID("git_pull")) {
+        m_git->OnPull(e);
+    } else if (toolId == XRCID("git_rebase")) {
+        m_git->OnRebase(e);
+    } else if (toolId == XRCID("git_push")) {
+        m_git->OnPush(e);
+    }
+}
+
+void GitView::OnAllReposMenuEvent(wxCommandEvent& event)
+{
+    wxUnusedVar(event);
+    // The "All repositories" entry of the pull / push / rebase dropdowns: the marker in the
+    // command string tells the handler to queue the action once per repository (multi-repo
+    // Phase 5). Remembered tool id of DoOnDropdown() says which command was asked for
+    DoDispatchToolbarCommand(m_allReposToolId, kGitAllReposMarker);
+}
+
 void GitView::DoOnDropdown(const wxString& commandName, int id, const wxAuiToolBarEvent& event)
 {
     if (event.IsDropDownClicked()) {
@@ -613,12 +735,34 @@ void GitView::DoOnDropdown(const wxString& commandName, int id, const wxAuiToolB
             item->Check(n == (size_t)lastUsed);
             arr.Add(entries.at(n).command);
         }
-        menu.Bind(wxEVT_MENU,
-                  wxCommandEventHandler(GitView::OnDropDownMenuEvent),
-                  this,
-                  0,
-                  arr.GetCount(),
-                  new GitCommandData(arr, commandName, id));
+        if (!arr.IsEmpty()) {
+            // the 0..N id range must not bind to the "All repositories" item below
+            menu.Bind(wxEVT_MENU,
+                      wxCommandEventHandler(GitView::OnDropDownMenuEvent),
+                      this,
+                      0,
+                      arr.GetCount(),
+                      new GitCommandData(arr, commandName, id));
+        }
+
+        // Multi-repo Phase 5: one extra entry queues the action once per repository instead of
+        // running it in the current one alone — the folder context menu stays the "target one
+        // repository" entry point, so no per-repository picker is needed here
+        if (m_git->IsMultiRepo()) {
+            if (!arr.IsEmpty()) {
+                menu.AppendSeparator();
+            }
+            m_allReposToolId = id;
+            menu.Append(kIdGitAllRepos, _("All repositories"));
+            menu.Bind(wxEVT_MENU, wxCommandEventHandler(GitView::OnAllReposMenuEvent), this, kIdGitAllRepos);
+        }
+
+        if (menu.GetMenuItemCount() == 0) {
+            // push has no configurable variants and the workspace is single-repository: the
+            // dropdown acts exactly like the button
+            DoDispatchToolbarCommand(id);
+            return;
+        }
 
         m_toolbar->SetToolSticky(id, true);
 
@@ -632,24 +776,37 @@ void GitView::DoOnDropdown(const wxString& commandName, int id, const wxAuiToolB
         // make sure the button is "un-stuck"
         m_toolbar->SetToolSticky(id, false);
 
-        menu.Unbind(wxEVT_MENU,
-                    wxCommandEventHandler(GitView::OnDropDownMenuEvent),
-                    this,
-                    0,
-                    arr.GetCount(),
-                    new GitCommandData(arr, commandName, id));
+        if (!arr.IsEmpty()) {
+            menu.Unbind(wxEVT_MENU,
+                        wxCommandEventHandler(GitView::OnDropDownMenuEvent),
+                        this,
+                        0,
+                        arr.GetCount(),
+                        new GitCommandData(arr, commandName, id));
+        }
     } else {
         // button clicked.
-        if (event.GetId() == XRCID("git_pull")) {
-            // do pull
-            wxCommandEvent e;
-            m_git->OnPull(e);
-        } else if (event.GetId() == XRCID("git_rebase")) {
-            // do rebase
-            wxCommandEvent e;
-            m_git->OnRebase(e);
+        DoDispatchToolbarCommand(event.GetId());
+    }
+}
+
+wxString GitView::GetSelectedRowRepo() const
+{
+    // The first selected row that carries GitClientData wins — multi-repo header rows (data
+    // == 0) are decoration and are deselected anyway (DoKeepHeaderRowsUnselected())
+    for (wxDataViewListCtrl* list : {m_dvListCtrl, m_dvListCtrlUnversioned}) {
+        wxDataViewItemArray items;
+        if (list->GetSelections(items) == 0) {
+            continue;
+        }
+        for (const auto& item : items) {
+            GitClientData* cd = reinterpret_cast<GitClientData*>(list->GetItemData(item));
+            if (cd && !cd->GetRepo().empty()) {
+                return cd->GetRepo();
+            }
         }
     }
+    return wxEmptyString;
 }
 
 void GitView::OnDropDownMenuEvent(wxCommandEvent& event)
@@ -682,7 +839,17 @@ void GitView::UpdateProgress([[maybe_unused]] unsigned long current, const wxStr
 
 bool GitView::IsProgressShown() const { return m_statusBar->IsRunning(); }
 
-bool GitView::IsDirty() const { return (m_dvListCtrl->GetItemCount() > 0); }
+bool GitView::IsDirty() const
+{
+    // header rows of a multi-repo workspace carry no GitClientData and are not changes —
+    // only a row with data makes the view dirty
+    for (size_t i = 0; i < static_cast<size_t>(m_dvListCtrl->GetItemCount()); ++i) {
+        if (m_dvListCtrl->GetItemData(m_dvListCtrl->RowToItem(i)) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 void GitView::OnStclogStcChange(wxStyledTextEvent& event) { event.Skip(); }
 
@@ -704,6 +871,11 @@ void GitView::OnUnversionedFileActivated(wxDataViewEvent& event)
 
 void GitView::OnUnversionedFileContextMenu(wxDataViewEvent& event)
 {
+    // a repository header row must not pop the file menu up on its own
+    if (!HasSelectedFileRows(m_dvListCtrlUnversioned)) {
+        return;
+    }
+
     wxMenu menu;
     menu.Append(XRCID("git-open-unversionsed-file"), _("Open File"));
     menu.Append(XRCID("git-add-unversionsed-file"), _("Add File"));
@@ -820,10 +992,10 @@ void GitView::ShowLog()
 
 wxString GitView::GetPrompt() const
 {
-    // The console prompt names the **primary** repository also in a multi-repository
-    // workspace: the still-unrouted whole-workspace commands (pull / push / commit) run there
-    // until the whole-repo actions phase (multi-repo Phase 5)
-    wxString prompt_str = m_git->GetRepositoryPath();
+    // Multi-repo Phase 5: the console prompt names the repository the whole-repo commands
+    // (pull / push) target — the active editor's repository, falling back to the primary one
+    // when no editor is open or its file belongs to no known repository
+    wxString prompt_str = m_git->ActiveRepoRoot();
 #ifndef __WXMSW__
     wxString home_dir = ::wxGetHomeDir();
     if (prompt_str.StartsWith(home_dir)) {

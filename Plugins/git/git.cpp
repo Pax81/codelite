@@ -37,6 +37,7 @@
 #include "GitStatusCode.hpp"
 #include "GitUserEmailDialog.h"
 #include "GitView.h"
+#include "JSON.h"
 #include "Keyboard/clKeyboardManager.h"
 #include "StringUtils.h"
 #include "bitmap_loader.h"
@@ -335,6 +336,7 @@ GitPlugin::GitPlugin(IManager* manager)
     EventNotifier::Get()->Bind(wxEVT_FILE_NOT_FOUND, &GitPlugin::OnWatchedFileChanged, this);
     EventNotifier::Get()->Bind(wxEVT_SIDEBAR_SELECTION_CHANGED, &GitPlugin::OnSideBarPageChanged, this);
     EventNotifier::Get()->Bind(wxEVT_GIT_REPOS_CHANGED, &GitPlugin::OnReposChanged, this);
+    EventNotifier::Get()->Bind(wxEVT_GIT_MARKER_CLICKED, &GitPlugin::OnGitMarkerClicked, this);
 
     wxTheApp->Bind(wxEVT_MENU, &GitPlugin::OnFolderPullRebase, this, XRCID("git_pull_rebase_folder"));
     wxTheApp->Bind(wxEVT_MENU, &GitPlugin::OnFolderCommit, this, XRCID("git_commit_folder"));
@@ -603,6 +605,7 @@ void GitPlugin::UnPlug()
     EventNotifier::Get()->Unbind(wxEVT_FILES_MODIFIED_REPLACE_IN_FILES, &GitPlugin::OnReplaceInFiles, this);
     EventNotifier::Get()->Unbind(wxEVT_SIDEBAR_SELECTION_CHANGED, &GitPlugin::OnSideBarPageChanged, this);
     EventNotifier::Get()->Unbind(wxEVT_GIT_REPOS_CHANGED, &GitPlugin::OnReposChanged, this);
+    EventNotifier::Get()->Unbind(wxEVT_GIT_MARKER_CLICKED, &GitPlugin::OnGitMarkerClicked, this);
 
     EventNotifier::Get()->Unbind(wxEVT_FILE_LOADED, &GitPlugin::OnFileLoadedForMarkers, this);
     EventNotifier::Get()->Unbind(wxEVT_EDITOR_MODIFIED, &GitPlugin::OnEditorModifiedForMarkers, this);
@@ -938,6 +941,53 @@ void GitPlugin::OnFileDiffSelected(wxCommandEvent& e)
         if (!commandOutput.IsEmpty()) {
             DoShowDiffViewer(commandOutput, filename, repo);
         }
+    }
+}
+
+void GitPlugin::OnGitMarkerClicked(clCommandEvent& e)
+{
+    // The markers provider skips remote workspaces, so no marker — and no such click — exists
+    // there; guard anyway, this flow has no SFTP download path
+    if (IsRemoteWorkspace()) {
+        return;
+    }
+
+    // Payload: GetFileName() = absolute file path (RealPath-normalized), GetString() = JSON
+    // {"line":N} with N the 0-based buffer line resolved on the first press of the double-click
+    const wxString path = e.GetFileName();
+    if (path.IsEmpty()) {
+        return;
+    }
+    const int line = JSON(e.GetString()).toElement().namedObject("line").toInt(wxNOT_FOUND);
+    if (line == wxNOT_FOUND) {
+        return;
+    }
+
+    // The same flow as OnFileDiffSelected() for one file: the repository that owns the file
+    // runs the command, HEAD's content comes from `git show` and the right side is the on-disk
+    // file — the editor arms the click only on an unmodified buffer, so the disk file is the
+    // buffer content the marker described
+    wxString repo = RepoRootForFile(path);
+    if (repo.empty()) {
+        // the plugin knows no repository for this file: run the command from the file's own
+        // folder and let git locate the repository itself
+        repo = wxFileName(path).GetPath(wxPATH_UNIX);
+    }
+
+    wxString cmd = "show HEAD:";
+    cmd << MakeQuotedRelative(path, repo);
+
+    wxString commandOutput;
+    DoExecuteCommandSync(cmd, &commandOutput, repo);
+    if (commandOutput.IsEmpty()) {
+        // the file is not in HEAD (e.g. untracked) — a no-op, same as the "Diff HEAD" menu action
+        return;
+    }
+
+    if (auto* frame = DoShowDiffViewer(commandOutput, path, repo)) {
+        // single-view mode or an identical file leave no sequence to jump to: the tab then
+        // simply stays where a fresh diff opens (the first hunk)
+        frame->GotoDiffAtRightFileLine(line);
     }
 }
 
@@ -3191,7 +3241,7 @@ void GitPlugin::LoadDefaultGitCommands(GitEntry& data, bool overwrite /*= false*
     }
 }
 
-void GitPlugin::DoShowDiffViewer(const wxString& headFile, const wxString& fileName, const wxString& repoRoot)
+clDiffFrame* GitPlugin::DoShowDiffViewer(const wxString& headFile, const wxString& fileName, const wxString& repoRoot)
 {
     // @p fileName may arrive quoted (it doubles as the argument of `git show HEAD:`) — the
     // path below must be the plain one
@@ -3224,7 +3274,7 @@ void GitPlugin::DoShowDiffViewer(const wxString& headFile, const wxString& fileN
         remote_path = remote_file.GetFullPath(wxPATH_UNIX);
         right_file = clSFTPManager::Get().Download(remote_path, m_remoteWorkspaceAccount).GetFullPath();
 #else
-        return;
+        return nullptr;
 #endif
     } else {
         wxFileName fnWorkingCopy(cleanFileName);
@@ -3238,7 +3288,7 @@ void GitPlugin::DoShowDiffViewer(const wxString& headFile, const wxString& fileN
         r.remotePath.swap(remote_path);
     }
 
-    clDiffFrame::Open(l, r, true);
+    return clDiffFrame::Open(l, r, true);
 }
 
 void GitPlugin::OnRebase(wxCommandEvent& e)

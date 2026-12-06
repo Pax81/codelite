@@ -557,11 +557,7 @@ void DiffSideBySidePanel::OnNextDiffSequence(wxCommandEvent& event)
     if ((m_cur_sequence + 1) >= (int)m_sequences.size())
         return;
 
-    m_cur_sequence++; // advance the sequence
-    int firstLine = m_sequences.at(m_cur_sequence).first;
-    int lastLine = m_sequences.at(m_cur_sequence).second;
-    DoDrawSequenceMarkers(firstLine, lastLine, m_stcLeft);
-    DoDrawSequenceMarkers(firstLine, lastLine, m_stcRight);
+    DoJumpToSequence(m_cur_sequence + 1);
 }
 
 void DiffSideBySidePanel::OnPrevDiffSequence(wxCommandEvent& event)
@@ -570,11 +566,74 @@ void DiffSideBySidePanel::OnPrevDiffSequence(wxCommandEvent& event)
     if ((m_cur_sequence - 1) < 0 || (m_cur_sequence - 1) >= (int)m_sequences.size())
         return;
 
-    m_cur_sequence--;
+    DoJumpToSequence(m_cur_sequence - 1);
+}
+
+void DiffSideBySidePanel::DoJumpToSequence(int idx)
+{
+    m_cur_sequence = idx; // the sequence to highlight
     int firstLine = m_sequences.at(m_cur_sequence).first;
     int lastLine = m_sequences.at(m_cur_sequence).second;
     DoDrawSequenceMarkers(firstLine, lastLine, m_stcLeft);
     DoDrawSequenceMarkers(firstLine, lastLine, m_stcRight);
+}
+
+int RightFileLineToViewLine(int rightFileLine, const std::vector<int>& placeholders)
+{
+    // Fixed point: the view line is the file line shifted down by every placeholder line at or
+    // above it. count(placeholders <= v) is monotonic in v, so this converges in a few passes.
+    // upper_bound (and not lower_bound) is what makes a file line that maps onto a placeholder
+    // land on the line *after* the placeholder instead of on the placeholder itself.
+    int v = rightFileLine;
+    while (true) {
+        const int numPlaceholders =
+            int(std::upper_bound(placeholders.begin(), placeholders.end(), v) - placeholders.begin());
+        const int next = rightFileLine + numPlaceholders;
+        if (next == v) {
+            return v;
+        }
+        v = next;
+    }
+}
+
+bool DiffSideBySidePanel::GotoDiffAtRightFileLine(int rightFileLine)
+{
+    // In single-view mode there is no aligned right pane, so the line mapping below has no
+    // meaning. The view stays where a fresh diff starts (first hunk); no view mode is
+    // switched behind the user's back.
+    if (m_config.IsSingleViewMode()) {
+        return false;
+    }
+    // Identical files (or no diff computed yet)
+    if (m_sequences.empty()) {
+        return false;
+    }
+
+    const int viewLine = RightFileLineToViewLine(rightFileLine, m_rightPlaceholdersMarkers);
+
+    // The sequence covering the requested line, if any...
+    int idx = wxNOT_FOUND;
+    for (size_t i = 0; i < m_sequences.size(); ++i) {
+        if (m_sequences[i].first <= viewLine && viewLine < m_sequences[i].second) {
+            idx = int(i);
+            break;
+        }
+    }
+    // ...else the first sequence following it, else the last one
+    if (idx == wxNOT_FOUND) {
+        for (size_t i = 0; i < m_sequences.size(); ++i) {
+            if (m_sequences[i].first >= viewLine) {
+                idx = int(i);
+                break;
+            }
+        }
+    }
+    if (idx == wxNOT_FOUND) {
+        idx = int(m_sequences.size()) - 1;
+    }
+
+    DoJumpToSequence(idx);
+    return true;
 }
 
 void DiffSideBySidePanel::OnRefreshDiff(wxCommandEvent& event)

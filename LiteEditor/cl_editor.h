@@ -1098,10 +1098,25 @@ private:
     void OnSciUpdateUI(wxStyledTextEvent& event);
     void OnGitMarkersPaint(wxPaintEvent& event);
     void DoDrawGitChangeMarkers(wxDC& dc);
+    /**
+     * @brief The clicked line for a point in the left gutter, or wxNOT_FOUND.
+     */
+    int DoGitMarkerLineFromPoint(const wxPoint& pt);
+    /**
+     * @brief Remember a left-button press that landed on a git change marker bar, so the
+     * double-click handler can deliver it. Clears the previous remember first and re-arms
+     * only when every gate passes.
+     */
+    void DoRememberGitMarkerPress(const wxPoint& pt, int mods, long stamp);
+    /**
+     * @brief Whether the remembered press happened within the double-click time of stamp.
+     */
+    bool DoGitMarkerPressIsFresh(long stamp) const;
     void OnContextMenu(wxContextMenuEvent& event);
     void OnKeyDown(wxKeyEvent& event);
     void OnKeyUp(wxKeyEvent& event);
     void OnLeftDown(wxMouseEvent& event);
+    void OnGitMarkerLeftDClick(wxMouseEvent& event);
     void OnMotion(wxMouseEvent& event);
     void OnLeftUp(wxMouseEvent& event);
     void OnLeaveWindow(wxMouseEvent& event);
@@ -1132,6 +1147,18 @@ private:
     // Git change markers (lines added/modified/deleted compared to HEAD), sorted by document
     // line. The colours are NOT stored here: they are resolved from the theme at paint time.
     ChangeMarkers m_gitChangeMarkers;
+
+    // Git marker bar width, in DIPs (FromDIP() is applied where it is used): the bar is painted
+    // this wide at x = 0 and the double-click gesture arms only inside it, so the paint
+    // (DoDrawGitChangeMarkers) and the click gate (DoRememberGitMarkerPress) share one value.
+    static constexpr int kGitMarkerWidthDip = 3;
+
+    // The marker double-click gesture: press 1 (a normal margin click) resolves the pressed line
+    // and remembers it here, press 2 (wxEVT_LEFT_DCLICK) posts the event and clears the remember.
+    // Neither press is consumed - both continue to Scintilla exactly as today.
+    int m_gitMarkerPressLine = wxNOT_FOUND;
+    wxPoint m_gitMarkerPressPos; ///< stored for debugging only (the layout may shift before press 2)
+    long m_gitMarkerPressStamp = 0;
 
     wxStopWatch m_watch;
     ContextBasePtr m_context;

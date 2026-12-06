@@ -119,3 +119,8 @@ clDiffFrame* clDiffFrame::Open(const wxFileName& left, const wxFileName& right, 
     panel->ShowInTab(title);
     return panel;
 }
+
+bool clDiffFrame::GotoDiffAtRightFileLine(int rightFileLine)
+{
+    return m_diffView->GotoDiffAtRightFileLine(rightFileLine);
+}

@@ -550,6 +550,12 @@ clEditor::clEditor(wxWindow* parent)
 
     Connect(m_timerHighlightMarkers->GetId(), wxEVT_TIMER, wxTimerEventHandler(clEditor::OnTimer), nullptr, this);
 
+    // One-shot replay timer of the git marker press: when a press on the marker bar turns out to
+    // be a plain click (no double-click follows), it performs the fold-margin click at press time.
+    m_gitMarkerFoldTimer = new wxTimer(this);
+    Connect(
+        m_gitMarkerFoldTimer->GetId(), wxEVT_TIMER, wxTimerEventHandler(clEditor::OnGitMarkerFoldTimer), nullptr, this);
+
     ms_bookmarkShapes[wxT("Small Rectangle")] = wxSTC_MARK_SMALLRECT;
     ms_bookmarkShapes[wxT("Rounded Rectangle")] = wxSTC_MARK_ROUNDRECT;
     ms_bookmarkShapes[wxT("Small Arrow")] = wxSTC_MARK_ARROW;
@@ -620,6 +626,11 @@ clEditor::~clEditor()
     Disconnect(m_timerHighlightMarkers->GetId(), wxEVT_TIMER, wxTimerEventHandler(clEditor::OnTimer), nullptr, this);
     m_timerHighlightMarkers->Stop();
     wxDELETE(m_timerHighlightMarkers);
+
+    Disconnect(
+        m_gitMarkerFoldTimer->GetId(), wxEVT_TIMER, wxTimerEventHandler(clEditor::OnGitMarkerFoldTimer), nullptr, this);
+    m_gitMarkerFoldTimer->Stop();
+    wxDELETE(m_gitMarkerFoldTimer);
 
     // find deltas
     wxDELETE(m_deltas);
@@ -1600,28 +1611,30 @@ int clEditor::DoGitMarkerLineFromPoint(const wxPoint& pt)
     return pos == wxSTC_INVALID_POSITION ? wxNOT_FOUND : LineFromPosition(pos);
 }
 
-void clEditor::DoRememberGitMarkerPress(const wxPoint& pt, int mods, long stamp)
+bool clEditor::DoRememberGitMarkerPress(const wxPoint& pt, int mods, long stamp)
 {
     // Clear the remember first and re-arm only when every gate passes: a press that misses the
     // bar always disarms, so a later double-click can never pick up an old press.
     m_gitMarkerPressLine = wxNOT_FOUND;
+    m_gitMarkerPressConsumed = false;
+    m_gitMarkerFoldTimer->Stop();
 
     if (m_gitChangeMarkers.empty() || pt.x >= FromDIP(kGitMarkerWidthDip)) {
         // no markers at all, or the press is outside the drawn bar: two cheap comparisons and out
-        return;
+        return false;
     }
     if (mods != wxMOD_NONE) {
         // modifier clicks belong to the hyperlink Ctrl+click block of OnLeftDown
-        return;
+        return false;
     }
     if (GetModify()) {
         // the gesture works on saved content only: markers become actionable on save
-        return;
+        return false;
     }
 
     const int line = DoGitMarkerLineFromPoint(pt);
     if (line == wxNOT_FOUND) {
-        return;
+        return false;
     }
 
     // The vector is sorted by (m_line, m_type) and several markers can share one line (Modified +
@@ -1637,23 +1650,39 @@ void clEditor::DoRememberGitMarkerPress(const wxPoint& pt, int mods, long stamp)
         markerOnLine = m_gitChangeMarkers.front().m_line == -1;
     }
     if (!markerOnLine) {
-        return;
+        return false;
     }
 
     m_gitMarkerPressLine = line;
     m_gitMarkerPressPos = pt;
     m_gitMarkerPressStamp = stamp;
+
+    if (GetMarginWidth(FOLD_MARGIN_ID) <= 0 || !GetMarginSensitive(FOLD_MARGIN_ID)) {
+        // Nothing to defer: the bar sits on the fold margin, and without it the press is not a
+        // fold-margin click - let it continue to Scintilla as a plain margin press.
+        return false;
+    }
+
+    // Consume the press: the fold must not run yet, because only press 2 tells the OS whether
+    // this gesture is a double-click. Arm the replay instead - a plain click performs the
+    // fold-margin click once the OS double-click time expires, a double-click cancels it.
+    m_gitMarkerPressConsumed = true;
+    SetFocus(); // wxSTC::OnMouseLeftDown does this for the presses we let through, do it for this one
+    m_gitMarkerFoldTimer->Start(DoGitMarkerDoubleClickTime(), wxTIMER_ONE_SHOT);
+    return true;
+}
+
+int clEditor::DoGitMarkerDoubleClickTime()
+{
+    int metric = wxSystemSettings::GetMetric(wxSYS_DCLICK_MSEC);
+    return metric > 0 ? metric : 500; // the metric is not implemented on every platform
 }
 
 bool clEditor::DoGitMarkerPressIsFresh(long stamp) const
 {
     // Secondary guard only: the OS already enforces the double-click time and distance before it
-    // emits wxEVT_LEFT_DCLICK, and DoRememberGitMarkerPress clears the remember on every press 1.
-    int metric = wxSystemSettings::GetMetric(wxSYS_DCLICK_MSEC);
-    if (metric == -1) {
-        metric = 500; // the metric is not implemented on this platform
-    }
-    return (stamp - m_gitMarkerPressStamp) <= metric;
+    // emits wxEVT_LEFT_DCLICK, and DoRememberGitMarkerPress clears the remember on every press.
+    return (stamp - m_gitMarkerPressStamp) <= DoGitMarkerDoubleClickTime();
 }
 
 void clEditor::DoEnsureCaretIsVisible(int pos, bool preserveSelection)
@@ -1790,6 +1819,46 @@ void clEditor::OnSciUpdateUI(wxStyledTextEvent& event)
     }
 }
 
+void clEditor::DoFoldMarginClick(int nLine)
+{
+    DoToggleFold(nLine, "...");
+
+    int caret_pos = GetCurrentPos();
+    if (caret_pos != wxNOT_FOUND) {
+        int caret_line = LineFromPosition(caret_pos);
+        if (caret_line != wxNOT_FOUND && GetLineVisible(caret_line) == false) {
+            // the caret line is hidden (i.e. stuck in a fold) so set it somewhere else
+            while (caret_line >= 0) {
+                if ((GetFoldLevel(caret_line) & wxSTC_FOLDLEVELHEADERFLAG) && GetLineVisible(caret_line)) {
+                    SetCaretAt(PositionFromLine(caret_line));
+                    break;
+                }
+                caret_line--;
+            }
+        }
+    }
+
+    // Try to make as much as possible of the originally-displayed code stay in the same
+    // screen position That's no problem if the fold-head is visible: that line and above
+    // automatically stay in place However if it's off screen and the user clicks in a
+    // margin to fold, no part of the function will stay on screen The following code
+    // scrolls the correct amount to keep the position of the lines *below* the function
+    // unchanged
+    // This also brings the newly-folded function into view.
+    // NB It fails if the cursor was originally inside the new fold; but at least then the
+    // fold head gets shown
+    int foldparent = GetFoldParent(nLine);
+    int firstvisibleline = GetFirstVisibleLine();
+    if (!(GetFoldLevel(nLine) & wxSTC_FOLDLEVELHEADERFLAG) // If the click was below the fold head
+        && (foldparent < firstvisibleline)) {              // and the fold head is off the screen
+        int linestoscroll = foldparent - GetLastChild(foldparent, -1);
+        // If there are enough lines above the screen to scroll downwards, do so
+        if ((firstvisibleline + linestoscroll) >= 0) { // linestoscroll will always be negative
+            LineScroll(0, linestoscroll);
+        }
+    }
+}
+
 void clEditor::OnMarginClick(wxStyledTextEvent& event)
 {
     int nLine = LineFromPosition(event.GetPosition());
@@ -1857,42 +1926,7 @@ void clEditor::OnMarginClick(wxStyledTextEvent& event)
     case FOLD_MARGIN_ID:
         // fold margin
         {
-            DoToggleFold(nLine, "...");
-
-            int caret_pos = GetCurrentPos();
-            if (caret_pos != wxNOT_FOUND) {
-                int caret_line = LineFromPosition(caret_pos);
-                if (caret_line != wxNOT_FOUND && GetLineVisible(caret_line) == false) {
-                    // the caret line is hidden (i.e. stuck in a fold) so set it somewhere else
-                    while (caret_line >= 0) {
-                        if ((GetFoldLevel(caret_line) & wxSTC_FOLDLEVELHEADERFLAG) && GetLineVisible(caret_line)) {
-                            SetCaretAt(PositionFromLine(caret_line));
-                            break;
-                        }
-                        caret_line--;
-                    }
-                }
-            }
-
-            // Try to make as much as possible of the originally-displayed code stay in the same
-            // screen position That's no problem if the fold-head is visible: that line and above
-            // automatically stay in place However if it's off screen and the user clicks in a
-            // margin to fold, no part of the function will stay on screen The following code
-            // scrolls the correct amount to keep the position of the lines *below* the function
-            // unchanged
-            // This also brings the newly-folded function into view.
-            // NB It fails if the cursor was originally inside the new fold; but at least then the
-            // fold head gets shown
-            int foldparent = GetFoldParent(nLine);
-            int firstvisibleline = GetFirstVisibleLine();
-            if (!(GetFoldLevel(nLine) & wxSTC_FOLDLEVELHEADERFLAG) // If the click was below the fold head
-                && (foldparent < firstvisibleline)) {              // and the fold head is off the screen
-                int linestoscroll = foldparent - GetLastChild(foldparent, -1);
-                // If there are enough lines above the screen to scroll downwards, do so
-                if ((firstvisibleline + linestoscroll) >= 0) { // linestoscroll will always be negative
-                    LineScroll(0, linestoscroll);
-                }
-            }
+            DoFoldMarginClick(nLine);
         }
         break;
     default:
@@ -3776,26 +3810,55 @@ void clEditor::OnLeftDown(wxMouseEvent& event)
     }
 
     // Remember a press that lands on a git change marker bar, so the double-click handler can
-    // deliver its line. Nothing here consumes the press.
-    DoRememberGitMarkerPress(event.GetPosition(), event.GetModifiers(), event.GetTimestamp());
-    event.Skip();
+    // deliver its line. A fully armed press is consumed here and its fold-margin click is either
+    // replayed by the timer (plain click) or cancelled by the double-click (diff only).
+    if (!DoRememberGitMarkerPress(event.GetPosition(), event.GetModifiers(), event.GetTimestamp())) {
+        event.Skip();
+    }
 }
 
 void clEditor::OnGitMarkerLeftDClick(wxMouseEvent& event)
 {
-    // Second press of a double-click whose first press landed on a git change marker bar: post
-    // the event, then let the double-click continue to Scintilla as a normal margin double-click
-    // (this handler runs before wxSTC's static table entry; Skip() hands the press back to it).
-    // AddPendingEvent - not ProcessEvent - so the diff handler's blocking git subprocess and the
-    // new notebook page never re-enter the event loop from inside a mouse press.
-    if (m_gitMarkerPressLine != wxNOT_FOUND && event.GetModifiers() == wxMOD_NONE && !GetModify() &&
-        DoGitMarkerPressIsFresh(event.GetTimestamp())) {
+    // Press 2 of a double-click whose press 1 landed on a git change marker bar. This handler
+    // runs before wxSTC's static table entry, so it can keep press 2 from Scintilla - and it
+    // must, when press 1 was consumed: the gesture has to fold nothing at all. AddPendingEvent
+    // - not ProcessEvent - so the diff handler's blocking git subprocess and the new notebook
+    // page never re-enter the event loop from inside a mouse press.
+    const bool armed = m_gitMarkerPressLine != wxNOT_FOUND;
+    const bool consumed = m_gitMarkerPressConsumed;
+    const int pressLine = m_gitMarkerPressLine;
+    m_gitMarkerPressLine = wxNOT_FOUND;
+    m_gitMarkerPressConsumed = false;
+
+    const bool post =
+        armed && event.GetModifiers() == wxMOD_NONE && !GetModify() && DoGitMarkerPressIsFresh(event.GetTimestamp());
+
+    if (post) {
+        // The pending fold dies here: a double-click on the bar opens the diff and leaves every
+        // fold exactly as it was.
+        m_gitMarkerFoldTimer->Stop();
+
         clCommandEvent evt(wxEVT_GIT_MARKER_CLICKED);
         evt.SetFileName(FileUtils::RealPath(GetFileName().GetFullPath()));
-        evt.SetString(wxString::Format("{\"line\":%d}", m_gitMarkerPressLine));
+        evt.SetString(wxString::Format("{\"line\":%d}", pressLine));
         EventNotifier::Get()->AddPendingEvent(evt);
+
+        if (consumed) {
+            return; // do not Skip: press 2 must not reach Scintilla either
+        }
+    }
+    event.Skip();
+}
+
+void clEditor::OnGitMarkerFoldTimer(wxTimerEvent& event)
+{
+    // No double-click followed the press on the marker bar: it was a plain click after all, so
+    // perform the fold-margin click now that press 1 was holding back.
+    if (m_gitMarkerPressLine != wxNOT_FOUND) {
+        DoFoldMarginClick(m_gitMarkerPressLine);
     }
     m_gitMarkerPressLine = wxNOT_FOUND;
+    m_gitMarkerPressConsumed = false;
     event.Skip();
 }
 

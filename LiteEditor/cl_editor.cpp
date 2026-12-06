@@ -1619,8 +1619,8 @@ bool clEditor::DoRememberGitMarkerPress(const wxPoint& pt, int mods, long stamp)
     m_gitMarkerPressConsumed = false;
     m_gitMarkerFoldTimer->Stop();
 
-    if (m_gitChangeMarkers.empty() || pt.x >= FromDIP(kGitMarkerWidthDip)) {
-        // no markers at all, or the press is outside the drawn bar: two cheap comparisons and out
+    if (m_gitChangeMarkers.empty() || pt.x >= FromDIP(kGitMarkerClickWidthDip)) {
+        // no markers at all, or the press is outside the click band: two cheap comparisons and out
         return false;
     }
     if (mods != wxMOD_NONE) {

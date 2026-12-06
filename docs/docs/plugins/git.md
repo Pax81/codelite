@@ -67,10 +67,12 @@ after git operations (commit, checkout, refresh, ...). The diff always runs agai
 commit), never against the index.
 
 **Double-click a bar** to open the diff view of that file (`HEAD` vs the file on disk) in a tab, scrolled to the hunk you
-clicked and with that hunk highlighted on both sides. This works on saved files only: while the file has unsaved changes,
-a double-click on a bar does nothing extra. A double-click **does not fold**: the code block stays exactly as it was. A
-**single click** on a bar keeps the normal fold margin behaviour and folds or unfolds the line - after a short delay
-(the double-click time), because a press on the bar waits to see whether it is the first press of a double-click.
+clicked and with that hunk highlighted on both sides. You do not have to hit the thin bar exactly: the double-click works
+in a band a little wider than the bar itself, in the left part of the fold margin. This works on saved files only: while
+the file has unsaved changes, a double-click on a bar does nothing extra. A double-click **does not fold**: the code block
+stays exactly as it was. A **single click** in that band keeps the normal fold margin behaviour and folds or unfolds the
+line - after a short delay (the double-click time), because a press there waits to see whether it is the first press of a
+double-click.
 
 The feature can be turned off in the git plugin settings (menu `Plugins` &#8594; `Git` &#8594; `Settings...`), via the checkbox
 "Show change markers in editor and minimap" (default: on).

@@ -1103,11 +1103,12 @@ private:
      */
     int DoGitMarkerLineFromPoint(const wxPoint& pt);
     /**
-     * @brief Remember a left-button press that landed on a git change marker bar, so the
-     * double-click handler can deliver it. Clears the previous remember first and re-arms
-     * only when every gate passes. A fully armed press is consumed: the fold-margin click is
-     * replayed when the double-click time expires without a double-click, and cancelled when
-     * one arrives. Returns whether OnLeftDown must NOT skip the press to Scintilla.
+     * @brief Remember a left-button press that landed on a git change marker bar (or in the
+     * slightly wider click band around it), so the double-click handler can deliver it. Clears
+     * the previous remember first and re-arms only when every gate passes. A fully armed press is
+     * consumed: the fold-margin click is replayed when the double-click time expires without a
+     * double-click, and cancelled when one arrives. Returns whether OnLeftDown must NOT skip the
+     * press to Scintilla.
      */
     bool DoRememberGitMarkerPress(const wxPoint& pt, int mods, long stamp);
     /**
@@ -1163,9 +1164,15 @@ private:
     ChangeMarkers m_gitChangeMarkers;
 
     // Git marker bar width, in DIPs (FromDIP() is applied where it is used): the bar is painted
-    // this wide at x = 0 and the double-click gesture arms only inside it, so the paint
-    // (DoDrawGitChangeMarkers) and the click gate (DoRememberGitMarkerPress) share one value.
+    // this wide at x = 0, which is what DoDrawGitChangeMarkers draws.
     static constexpr int kGitMarkerWidthDip = 3;
+
+    // The double-click band, in DIPs: a press inside it arms the git marker gesture, while a single
+    // click inside it keeps the normal fold behaviour. Deliberately wider than the painted bar - 3
+    // DIPs are hard to hit with the mouse - but still only the left part of the FromDIP(16) fold
+    // margin the bar is painted over, so a press here can never reach the line numbers or the
+    // symbol/breakpoint margin.
+    static constexpr int kGitMarkerClickWidthDip = 6;
 
     // The marker double-click gesture: press 1 (the fold-margin click at the bar) resolves the
     // pressed line and remembers it here, consumed so that it does not fold yet. If the double-click

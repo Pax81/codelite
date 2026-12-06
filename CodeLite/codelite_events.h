@@ -762,6 +762,13 @@ wxDECLARE_EXPORTED_EVENT(WXDLLIMPEXP_CL, wxEVT_EDITOR_MODIFIED, clCommandEvent);
 //   "deletedAfter" may contain -1, meaning "deletion above the first line".
 wxDECLARE_EXPORTED_EVENT(WXDLLIMPEXP_CL, wxEVT_GIT_FILE_CHANGES, clCommandEvent);
 
+// A git change marker bar has been double-clicked (sent by the editor, consumed by the git plugin).
+// Event type: clCommandEvent
+// Payload:
+// - GetFileName(): absolute file path, normalized with FileUtils::RealPath()
+// - GetString(): JSON object: {"line":N} - the 0-based buffer line resolved on the first press of the double-click.
+wxDECLARE_EXPORTED_EVENT(WXDLLIMPEXP_CL, wxEVT_GIT_MARKER_CLICKED, clCommandEvent);
+
 // Event: clCommandEvent
 // Sent when clang code completion encountered an error
 // use: event.GetString() to get the error message

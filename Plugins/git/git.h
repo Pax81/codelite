@@ -61,6 +61,7 @@
 class wxTerminalViewCtrl;
 class clTreeCtrl;
 class clCommandProcessor;
+class clDiffFrame;
 class GitCommitDlg;
 class GitChangesProvider;
 
@@ -286,8 +287,10 @@ private:
     void StartCodeLiteRemote();
     void ClearCodeLiteRemoteInfo();
     /// Shows HEAD-vs-working-copy diff of @p fileName. @p repoRoot is the repository that
-    /// owns the file (empty = the primary repository); @p fileName is resolved against it
-    void DoShowDiffViewer(const wxString& headFile, const wxString& fileName, const wxString& repoRoot);
+    /// owns the file (empty = the primary repository); @p fileName is resolved against it.
+    /// Returns the diff frame (an already-open tab with the same title is reselected), or
+    /// nullptr when the diff cannot be shown (remote workspace without SFTP)
+    clDiffFrame* DoShowDiffViewer(const wxString& headFile, const wxString& fileName, const wxString& repoRoot);
     void DoExecuteCommands(const GitCmd::Vec_t& commands, const wxString& workingDir);
     bool
     DoExecuteCommandSync(const wxString& command, wxString* commandOutput, const wxString& workingDir = wxEmptyString);
@@ -441,6 +444,9 @@ private:
     void OnMainFrameTitle(clCommandEvent& e);
     void OnSettings(wxCommandEvent& e);
     void OnFileDiffSelected(wxCommandEvent& e);
+    /// wxEVT_GIT_MARKER_CLICKED consumer: the editor's git change-marker bar was double-clicked —
+    /// opens the HEAD-vs-file diff scrolled to the clicked hunk
+    void OnGitMarkerClicked(clCommandEvent& e);
     void OnFileResetSelected(wxCommandEvent& e);
     void OnFileAddSelected(wxCommandEvent& e);
     void OnSwitchLocalBranch(wxCommandEvent& e);

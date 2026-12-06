@@ -66,6 +66,11 @@ The markers are updated when a file is opened, activated, saved, reloaded from d
 after git operations (commit, checkout, refresh, ...). The diff always runs against `HEAD` (working buffer vs last
 commit), never against the index.
 
+**Double-click a bar** to open the diff view of that file (`HEAD` vs the file on disk) in a tab, scrolled to the hunk you
+clicked and with that hunk highlighted on both sides. This works on saved files only: while the file has unsaved changes,
+a double-click on a bar does nothing extra. A **single click** on a bar is not taken away from the gutter - it keeps the
+normal fold margin behaviour and folds or unfolds the line.
+
 The feature can be turned off in the git plugin settings (menu `Plugins` &#8594; `Git` &#8594; `Settings...`), via the checkbox
 "Show change markers in editor and minimap" (default: on).
 
@@ -78,5 +83,12 @@ Known limitations (v1):
 - **Large files** (buffers over ~2 MB) are skipped.
 - **Binary, ignored and untracked-but-deleted files** show no markers; a file deleted from disk while still open hides
   its markers.
+- **Diff tab reuse:** the double-click tab is identified by the file's name and extension only, not by its folder - two
+  same-named files in different folders share one tab, and re-double-clicking after editing and saving reuses the tab
+  that is already open (refresh the diff view to see the new content).
+- **Single view mode:** with the diff view saved in single view, the tab opens at the first hunk instead of jumping to
+  the clicked one.
+- **Untracked / new files:** double-clicking a bar does nothing, there is no `HEAD` version to compare with - the same
+  as the "Diff HEAD" menu action.
 
  [1]: https://gitforwindows.org/

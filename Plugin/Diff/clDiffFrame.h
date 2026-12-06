@@ -36,5 +36,10 @@ public:
 
     /// Open a diff of 2 files. Like above, an open diff tab with the same title is selected instead
     static clDiffFrame* Open(const wxFileName& left, const wxFileName& right, bool isTempFile);
-};
 
+    /// Jump to the diff sequence containing (or first following) the given right-side line.
+    /// rightFileLine is 0-based in the right file's own numbering (placeholder lines not
+    /// counted). Returns false (nothing moves) when the view has no sequences or is in
+    /// single-view mode.
+    bool GotoDiffAtRightFileLine(int rightFileLine);
+};

@@ -525,6 +525,7 @@ clEditor::clEditor(wxWindow* parent)
     Bind(wxEVT_KEY_DOWN, &clEditor::OnKeyDown, this);
     Bind(wxEVT_KEY_UP, &clEditor::OnKeyUp, this);
     Bind(wxEVT_LEFT_DOWN, &clEditor::OnLeftDown, this);
+    Bind(wxEVT_LEFT_DCLICK, &clEditor::OnGitMarkerLeftDClick, this);
     Bind(wxEVT_MOTION, &clEditor::OnMotion, this);
     Bind(wxEVT_MOUSEWHEEL, &clEditor::OnMouseWheel, this);
     Bind(wxEVT_LEFT_UP, &clEditor::OnLeftUp, this);
@@ -1522,7 +1523,7 @@ void clEditor::DoDrawGitChangeMarkers(wxDC& dc)
     const ChangeMarkerColors colors = GetChangeMarkerColors();
     const int firstVisible = GetFirstVisibleLine();
     const int lastVisible = firstVisible + LinesOnScreen();
-    const int width = FromDIP(3);
+    const int width = FromDIP(kGitMarkerWidthDip);
 
     dc.SetPen(*wxTRANSPARENT_PEN);
 
@@ -1580,6 +1581,79 @@ void clEditor::DoDrawGitChangeMarkers(wxDC& dc)
         }
         }
     }
+}
+
+/// The clicked line for a point in the left gutter, or wxNOT_FOUND.
+/// SCI_POSITIONFROMPOINTCLOSE reports INVALID_POSITION for every x inside the gutter
+/// (Scintilla: Editor::SPositionFromLocation() rejects pt.x < vs.textStart), so probe from the
+/// text area's left edge instead - that keeps the y rule we actually need. Only x is clamped: a
+/// press in the empty area below the last line still reports a miss (SCI_POSITIONFROMPOINT would
+/// clamp y too and wrongly arm on the last line).
+int clEditor::DoGitMarkerLineFromPoint(const wxPoint& pt)
+{
+    // PositionFromLine wants a DOC line; the first *visible* doc line is always visible, so the
+    // probe cannot land inside a folded-away region. DocLineFromVisible is the same call the note
+    // in DoUpdateLineNumbers() uses for the same reason.
+    const int firstVisibleDocLine = DocLineFromVisible(GetFirstVisibleLine());
+    const int textLeft = PointFromPosition(PositionFromLine(firstVisibleDocLine)).x;
+    const int pos = PositionFromPointClose(std::max(pt.x, textLeft), pt.y);
+    return pos == wxSTC_INVALID_POSITION ? wxNOT_FOUND : LineFromPosition(pos);
+}
+
+void clEditor::DoRememberGitMarkerPress(const wxPoint& pt, int mods, long stamp)
+{
+    // Clear the remember first and re-arm only when every gate passes: a press that misses the
+    // bar always disarms, so a later double-click can never pick up an old press.
+    m_gitMarkerPressLine = wxNOT_FOUND;
+
+    if (m_gitChangeMarkers.empty() || pt.x >= FromDIP(kGitMarkerWidthDip)) {
+        // no markers at all, or the press is outside the drawn bar: two cheap comparisons and out
+        return;
+    }
+    if (mods != wxMOD_NONE) {
+        // modifier clicks belong to the hyperlink Ctrl+click block of OnLeftDown
+        return;
+    }
+    if (GetModify()) {
+        // the gesture works on saved content only: markers become actionable on save
+        return;
+    }
+
+    const int line = DoGitMarkerLineFromPoint(pt);
+    if (line == wxNOT_FOUND) {
+        return;
+    }
+
+    // The vector is sorted by (m_line, m_type) and several markers can share one line (Modified +
+    // Deleted, Added + Deleted), so std::binary_search with a single probe value would miss the
+    // other types sharing the line. Instead probe with ChangeType::Added - the lowest type, so
+    // lower_bound lands on the first entry of the m_line == line run, if any - and one comparison
+    // answers "is there a marker on this line?".
+    const auto probe = ChangeMarker{line, ChangeType::Added};
+    auto iter = std::lower_bound(m_gitChangeMarkers.begin(), m_gitChangeMarkers.end(), probe);
+    bool markerOnLine = (iter != m_gitChangeMarkers.end() && iter->m_line == line);
+    if (!markerOnLine && line == 0) {
+        // "deletion above the first line" (m_line == -1) is drawn at line 0's top edge, arm there
+        markerOnLine = m_gitChangeMarkers.front().m_line == -1;
+    }
+    if (!markerOnLine) {
+        return;
+    }
+
+    m_gitMarkerPressLine = line;
+    m_gitMarkerPressPos = pt;
+    m_gitMarkerPressStamp = stamp;
+}
+
+bool clEditor::DoGitMarkerPressIsFresh(long stamp) const
+{
+    // Secondary guard only: the OS already enforces the double-click time and distance before it
+    // emits wxEVT_LEFT_DCLICK, and DoRememberGitMarkerPress clears the remember on every press 1.
+    int metric = wxSystemSettings::GetMetric(wxSYS_DCLICK_MSEC);
+    if (metric == -1) {
+        metric = 500; // the metric is not implemented on this platform
+    }
+    return (stamp - m_gitMarkerPressStamp) <= metric;
 }
 
 void clEditor::DoEnsureCaretIsVisible(int pos, bool preserveSelection)
@@ -3700,6 +3774,28 @@ void clEditor::OnLeftDown(wxMouseEvent& event)
         // Clear any messages from the status bar
         clGetManager()->GetStatusBar()->SetMessage(wxEmptyString);
     }
+
+    // Remember a press that lands on a git change marker bar, so the double-click handler can
+    // deliver its line. Nothing here consumes the press.
+    DoRememberGitMarkerPress(event.GetPosition(), event.GetModifiers(), event.GetTimestamp());
+    event.Skip();
+}
+
+void clEditor::OnGitMarkerLeftDClick(wxMouseEvent& event)
+{
+    // Second press of a double-click whose first press landed on a git change marker bar: post
+    // the event, then let the double-click continue to Scintilla as a normal margin double-click
+    // (this handler runs before wxSTC's static table entry; Skip() hands the press back to it).
+    // AddPendingEvent - not ProcessEvent - so the diff handler's blocking git subprocess and the
+    // new notebook page never re-enter the event loop from inside a mouse press.
+    if (m_gitMarkerPressLine != wxNOT_FOUND && event.GetModifiers() == wxMOD_NONE && !GetModify() &&
+        DoGitMarkerPressIsFresh(event.GetTimestamp())) {
+        clCommandEvent evt(wxEVT_GIT_MARKER_CLICKED);
+        evt.SetFileName(FileUtils::RealPath(GetFileName().GetFullPath()));
+        evt.SetString(wxString::Format("{\"line\":%d}", m_gitMarkerPressLine));
+        EventNotifier::Get()->AddPendingEvent(evt);
+    }
+    m_gitMarkerPressLine = wxNOT_FOUND;
     event.Skip();
 }
 

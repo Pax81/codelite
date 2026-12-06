@@ -33,6 +33,9 @@
 #include <wx/aui/auibar.h>
 #include <wx/filename.h>
 
+/// right file line -> aligned view line, given the sorted right-pane placeholder lines
+WXDLLIMPEXP_SDK int RightFileLineToViewLine(int rightFileLine, const std::vector<int>& placeholders);
+
 class WXDLLIMPEXP_SDK DiffSideBySidePanel : public DiffSideBySidePanelBase
 {
     enum {
@@ -126,6 +129,13 @@ public:
      */
     bool HasFindBarFocus() const { return m_findBar->HasFocus(); }
 
+    /**
+     * @brief jump to the diff sequence containing (or first following) the given right-side line.
+     * rightFileLine is 0-based in the right file's own numbering (placeholder lines not counted).
+     * Returns false (nothing moves) when the view has no sequences or is in single-view mode.
+     */
+    bool GotoDiffAtRightFileLine(int rightFileLine);
+
 protected:
     void OnCopyFileFromRight(wxCommandEvent& event);
     void OnCopyFileLeftToRight(wxCommandEvent& event);
@@ -186,6 +196,8 @@ protected:
     void UpdateViews(const wxString& left, const wxString& right);
     void DoClean();
     void DoDrawSequenceMarkers(int firstLine, int lastLine, wxStyledTextCtrl* ctrl);
+    /// highlight the diff sequence at index @p idx (a valid index into m_sequences) on both panes
+    void DoJumpToSequence(int idx);
     void DoCopyCurrentSequence(wxStyledTextCtrl* from, wxStyledTextCtrl* to);
     void DoCopyFileContent(wxStyledTextCtrl* from, wxStyledTextCtrl* to);
     void DoGetPositionsToCopy(wxStyledTextCtrl* stc,

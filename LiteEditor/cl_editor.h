@@ -1105,18 +1105,32 @@ private:
     /**
      * @brief Remember a left-button press that landed on a git change marker bar, so the
      * double-click handler can deliver it. Clears the previous remember first and re-arms
-     * only when every gate passes.
+     * only when every gate passes. A fully armed press is consumed: the fold-margin click is
+     * replayed when the double-click time expires without a double-click, and cancelled when
+     * one arrives. Returns whether OnLeftDown must NOT skip the press to Scintilla.
      */
-    void DoRememberGitMarkerPress(const wxPoint& pt, int mods, long stamp);
+    bool DoRememberGitMarkerPress(const wxPoint& pt, int mods, long stamp);
     /**
      * @brief Whether the remembered press happened within the double-click time of stamp.
      */
     bool DoGitMarkerPressIsFresh(long stamp) const;
+    /**
+     * @brief The OS double-click time in ms (fallback 500 when the metric is unavailable).
+     */
+    static int DoGitMarkerDoubleClickTime();
+    /**
+     * @brief The fold-margin click effect for a document line: toggle its fold, move the caret
+     * out when it gets hidden and keep the view roughly stable. Shared by OnMarginClick and by
+     * the git marker gesture, which replays it when a press on the bar turns out to be a plain
+     * click.
+     */
+    void DoFoldMarginClick(int nLine);
     void OnContextMenu(wxContextMenuEvent& event);
     void OnKeyDown(wxKeyEvent& event);
     void OnKeyUp(wxKeyEvent& event);
     void OnLeftDown(wxMouseEvent& event);
     void OnGitMarkerLeftDClick(wxMouseEvent& event);
+    void OnGitMarkerFoldTimer(wxTimerEvent& event);
     void OnMotion(wxMouseEvent& event);
     void OnLeftUp(wxMouseEvent& event);
     void OnLeaveWindow(wxMouseEvent& event);
@@ -1153,12 +1167,17 @@ private:
     // (DoDrawGitChangeMarkers) and the click gate (DoRememberGitMarkerPress) share one value.
     static constexpr int kGitMarkerWidthDip = 3;
 
-    // The marker double-click gesture: press 1 (a normal margin click) resolves the pressed line
-    // and remembers it here, press 2 (wxEVT_LEFT_DCLICK) posts the event and clears the remember.
-    // Neither press is consumed - both continue to Scintilla exactly as today.
+    // The marker double-click gesture: press 1 (the fold-margin click at the bar) resolves the
+    // pressed line and remembers it here, consumed so that it does not fold yet. If the double-click
+    // time expires without press 2, OnGitMarkerFoldTimer replays the fold-margin click (a plain
+    // click keeps its fold); if press 2 (wxEVT_LEFT_DCLICK) arrives first, the pending fold is
+    // cancelled, the press is consumed too and only the diff event is posted - so a double-click
+    // opens the diff without touching the fold state.
     int m_gitMarkerPressLine = wxNOT_FOUND;
     wxPoint m_gitMarkerPressPos; ///< stored for debugging only (the layout may shift before press 2)
     long m_gitMarkerPressStamp = 0;
+    bool m_gitMarkerPressConsumed = false;   ///< whether the remembered press was kept from Scintilla
+    wxTimer* m_gitMarkerFoldTimer = nullptr; ///< one-shot: replays the fold click of a plain press
 
     wxStopWatch m_watch;
     ContextBasePtr m_context;
